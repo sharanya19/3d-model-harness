@@ -162,36 +162,58 @@ def _render_benchmark_report(report: Any, results_dir: Path) -> None:
         show_header=True,
     )
     table.add_column("Case ID", style="bold cyan")
+    table.add_column("Split")
     table.add_column("Status")
-    table.add_column("QA Score", justify="right")
+    table.add_column("QA (Delta)", justify="right")
     table.add_column("VLM", justify="right")
     table.add_column("Repairs", justify="right")
     table.add_column("Rollbacks", justify="right")
+    table.add_column("Retries/Fail", justify="right")
     table.add_column("Active (s)", justify="right")
-    table.add_column("Cooldown (s)", justify="right")
-    table.add_column("Peak VRAM", justify="right")
-    table.add_column("Temp (C)", justify="right")
+    table.add_column("VRAM / Temp", justify="right")
 
     for case in report.cases:
-        status_str = "[green]PASS[/green]" if case.passed else "[red]FAIL[/red]"
-        vlm_str = str(case.vlm_score) if case.vlm_score is not None else "-"
-        temp_str = str(case.peak_gpu_temp_c) if case.peak_gpu_temp_c is not None else "-"
+        manifest_tag = f" ({case.manifest_status})" if case.manifest_status else ""
+        status_str = (
+            f"[green]PASS[/green]{manifest_tag}"
+            if case.passed
+            else f"[red]FAIL[/red]{manifest_tag}"
+        )
+        if case.qa_delta is not None:
+            sign = "+" if case.qa_delta >= 0 else ""
+            qa_str = f"{case.qa_score:.1f} ({sign}{case.qa_delta:.1f})"
+        else:
+            qa_str = f"{case.qa_score:.1f}"
+        if case.vlm_score is not None or case.vlm_passed is not None:
+            score_part = str(case.vlm_score) if case.vlm_score is not None else "-"
+            if case.vlm_passed is True:
+                vlm_str = f"{score_part} (PASS)"
+            elif case.vlm_passed is False:
+                vlm_str = f"{score_part} (FAIL)"
+            else:
+                vlm_str = score_part
+        else:
+            vlm_str = "-"
+        temp_str = f"{case.peak_gpu_temp_c}C" if case.peak_gpu_temp_c is not None else "-"
         table.add_row(
             case.case_id,
+            case.split,
             status_str,
-            f"{case.qa_score:.1f}",
+            qa_str,
             vlm_str,
             str(case.repair_attempts),
             str(case.rollbacks),
+            f"{case.llm_retries} / {case.tool_failures}",
             f"{case.active_elapsed_s:.2f}",
-            f"{case.cooldown_wait_s:.2f}",
-            f"{case.peak_vram_mb} MB",
-            temp_str,
+            f"{case.peak_vram_mb} MB / {temp_str}",
         )
 
     console.print(table)
+    avg_vlm = f"{report.avg_vlm_score:.2f}" if report.avg_vlm_score is not None else "-"
     console.print(
         f"Pass rate: {report.pass_rate * 100:.1f}% | Avg QA: {report.avg_qa_score:.2f} | "
+        f"Avg VLM: {avg_vlm} | Retries: {report.total_llm_retries} | "
+        f"Tool failures: {report.total_tool_failures} | "
         f"Results: {results_dir / f'{report.bench_id}.json'}"
     )
 
@@ -528,6 +550,11 @@ def bench(
         "--case",
         help="Optional specific benchmark case ID(s) to run.",
     ),
+    split: list[str] | None = typer.Option(
+        None,
+        "--split",
+        help="Optional benchmark split(s) to run: eval | holdout",
+    ),
     img23d_backend: str | None = typer.Option(
         None,
         "--img23d-backend",
@@ -548,15 +575,19 @@ def bench(
     """Run the sequential evaluation benchmark suite and print a comparison scoreboard."""
     cfg = load_config(config_path)
     runner = BenchmarkRunner(cfg)
-    report = asyncio.run(
-        runner.run(
-            model_tier=model_tier,
-            case_ids=list(case) if case else None,
-            img23d_backend_override=img23d_backend,
-            skip_vlm=skip_vlm,
-            cases_path=cases_path,
+    try:
+        report = asyncio.run(
+            runner.run(
+                model_tier=model_tier,
+                case_ids=list(case) if case else None,
+                splits=list(split) if split else None,
+                img23d_backend_override=img23d_backend,
+                skip_vlm=skip_vlm,
+                cases_path=cases_path,
+            )
         )
-    )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--split / --case") from exc
     _render_benchmark_report(report, cfg.benchmarks_dir / "results")
 
 

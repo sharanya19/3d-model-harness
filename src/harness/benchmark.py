@@ -1,4 +1,4 @@
-"""Minimal expandable 3-case evaluation benchmark suite for the 3D asset harness."""
+"""Expandable evaluation benchmark suite for the 3D asset harness."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import time
 import tomllib
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 import uuid
 
 from harness.artifacts import RunManifest, RunStore
@@ -24,7 +24,10 @@ from harness.schemas import (
     BenchmarkCaseResult,
     BenchmarkCaseSpec,
     BenchmarkReport,
+    ConversationTurn,
 )
+
+_VALID_SPLITS = ("eval", "holdout")
 
 
 DEFECTIVE_CUBE_BPY_CODE = """\
@@ -143,10 +146,141 @@ def load_benchmark_cases(cases_path: Path) -> list[BenchmarkCaseSpec]:
     return specs
 
 
+def _format_qa_delta(qa_score: float, qa_delta: float | None) -> str:
+    if qa_delta is None:
+        return f"{qa_score:.1f}"
+    sign = "+" if qa_delta >= 0 else ""
+    return f"{qa_score:.1f} ({sign}{qa_delta:.1f})"
+
+
+def _format_vlm_cell(vlm_score: int | None, vlm_passed: bool | None) -> str:
+    if vlm_score is None and vlm_passed is None:
+        return "-"
+    score_part = str(vlm_score) if vlm_score is not None else "-"
+    if vlm_passed is True:
+        return f"{score_part} (PASS)"
+    if vlm_passed is False:
+        return f"{score_part} (FAIL)"
+    return score_part
+
+
+def _extract_run_telemetry(
+    manifest: RunManifest | None,
+    turns: list[ConversationTurn],
+) -> dict[str, Any]:
+    """Consolidate manifest step data and turn logs into guarded case telemetry."""
+    manifest_status = manifest.status if manifest is not None else ""
+    has_best_qa = manifest is not None and manifest.best_qa_score is not None
+    qa_score = float(manifest.best_qa_score) if has_best_qa else 0.0
+    export_path: str | None = None
+    manifest_error: str | None = None
+    vlm_score: int | None = None
+    repair_attempts = 0
+    rollbacks = 0
+
+    if manifest is not None:
+        if manifest.exports:
+            export_path = manifest.exports.get("glb") or next(
+                iter(manifest.exports.values())
+            )
+        if manifest.error:
+            manifest_error = manifest.error
+
+        for step in manifest.steps:
+            notes_lower = (step.notes or "").lower()
+            if (
+                step.stage == "visual_qa"
+                and step.status == "completed"
+                and step.qa_score is not None
+            ):
+                vlm_score = int(round(step.qa_score))
+            if "repair_" in notes_lower:
+                repair_attempts += 1
+            if "rolled back" in notes_lower or "rollback" in notes_lower:
+                rollbacks += 1
+
+    initial_qa_score: float | None = None
+    vlm_passed: bool | None = None
+    llm_retries = 0
+    tool_failures = 0
+    turn_repairs = 0
+    turn_rollbacks = 0
+    peak_turn_vram = 0
+
+    for turn in turns:
+        if turn.vram_peak_mb is not None:
+            peak_turn_vram = max(peak_turn_vram, int(round(float(turn.vram_peak_mb))))
+
+        payload = turn.payload if isinstance(turn.payload, dict) else {}
+
+        if turn.role == "qa" and initial_qa_score is None:
+            score_candidate = (
+                turn.qa_score_after
+                if turn.qa_score_after is not None
+                else turn.qa_score_before
+            )
+            if score_candidate is not None:
+                initial_qa_score = float(score_candidate)
+
+        if turn.role in ("assistant", "vlm"):
+            meta = payload.get("_llm_meta")
+            if isinstance(meta, dict):
+                llm_retries += int(meta.get("retries_used", 0) or 0)
+
+        if turn.role == "tool" and "ok" in payload and payload["ok"] is False:
+            tool_failures += 1
+
+        if turn.stage in ("geo_qa", "visual_qa") and turn.role == "assistant":
+            turn_repairs += 1
+
+        summary_lower = turn.prompt_summary.lower()
+        if "rolled back" in summary_lower or "rollback" in summary_lower:
+            turn_rollbacks += 1
+
+        if turn.role == "vlm" and payload:
+            if "passed" in payload and payload["passed"] is not None:
+                vlm_passed = bool(payload["passed"])
+            if "overall_score" in payload and payload["overall_score"] is not None:
+                vlm_score = int(round(float(payload["overall_score"])))
+            elif turn.qa_score_after is not None and vlm_score is None:
+                vlm_score = int(round(turn.qa_score_after))
+        elif (
+            turn.role == "vlm"
+            and turn.qa_score_after is not None
+            and vlm_score is None
+        ):
+            vlm_score = int(round(turn.qa_score_after))
+
+    qa_delta: float | None = None
+    if initial_qa_score is not None and has_best_qa:
+        qa_delta = round(qa_score - initial_qa_score, 2)
+
+    return {
+        "manifest_status": manifest_status,
+        "qa_score": qa_score,
+        "initial_qa_score": initial_qa_score,
+        "qa_delta": qa_delta,
+        "vlm_score": vlm_score,
+        "vlm_passed": vlm_passed,
+        "repair_attempts": max(repair_attempts, turn_repairs),
+        "rollbacks": max(rollbacks, turn_rollbacks),
+        "llm_retries": llm_retries,
+        "tool_failures": tool_failures,
+        "export_path": export_path,
+        "manifest_error": manifest_error,
+        "peak_turn_vram": peak_turn_vram,
+    }
+
+
 def render_benchmark_markdown(report: BenchmarkReport) -> str:
     """Render a Markdown comparison scoreboard for a ``BenchmarkReport``."""
     passed_count = sum(1 for c in report.cases if c.passed)
     total_count = len(report.cases)
+    avg_vlm_display = (
+        f"{report.avg_vlm_score:.2f} / 100"
+        if report.avg_vlm_score is not None
+        else "-"
+    )
     lines = [
         f"# Benchmark Report: `{report.bench_id}`",
         "",
@@ -155,37 +289,75 @@ def render_benchmark_markdown(report: BenchmarkReport) -> str:
         f"- **Model Tier:** `{report.model_tier}`",
         f"- **Pass Rate:** `{report.pass_rate * 100:.1f}%` ({passed_count}/{total_count})",
         f"- **Average QA Score:** `{report.avg_qa_score:.2f}` / 100",
+        f"- **Average VLM Score:** `{avg_vlm_display}`",
+        f"- **Total LLM Retries:** `{report.total_llm_retries}`",
+        f"- **Total Tool Failures:** `{report.total_tool_failures}`",
         f"- **Total Active Time:** `{report.total_active_s:.2f}s`",
         f"- **Total Cooldown Wait:** `{report.total_cooldown_s:.2f}s`",
         "",
         "## Case Results",
         "",
         (
-            "| Case ID | Run ID | Model | Passed | QA Score | VLM Score | "
-            "Repairs | Rollbacks | Active (s) | Cooldown (s) | Peak VRAM (MB) | "
-            "Peak Temp (C) | Output / Error |"
+            "| Case ID | Split | Run ID | Model | Passed | Manifest | QA (Delta) | VLM | "
+            "Repairs | Rollbacks | Retries | Tool Fail | Active (s) | Cooldown (s) | "
+            "Peak VRAM (MB) | Peak Temp (C) | Output / Error |"
         ),
         (
-            "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|"
+            "|---|---|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|"
         ),
     ]
 
     if not report.cases:
-        lines.append("| _none_ | - | - | - | - | - | - | - | - | - | - | - | - |")
+        lines.append(
+            "| _none_ | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - |"
+        )
     else:
         for c in report.cases:
-            vlm_display = str(c.vlm_score) if c.vlm_score is not None else "-"
+            qa_display = _format_qa_delta(c.qa_score, c.qa_delta)
+            vlm_display = _format_vlm_cell(c.vlm_score, c.vlm_passed)
             temp_display = (
                 f"{c.peak_gpu_temp_c}" if c.peak_gpu_temp_c is not None else "-"
             )
             passed_display = "PASS" if c.passed else "FAIL"
+            manifest_display = c.manifest_status or "-"
             detail = c.error or c.export_path or "-"
             lines.append(
-                f"| `{_escape_md_cell(c.case_id)}` | `{_escape_md_cell(c.run_id or '-')}` | "
-                f"`{_escape_md_cell(c.model_id or '-')}` | {passed_display} | "
-                f"{c.qa_score:.1f} | {vlm_display} | {c.repair_attempts} | "
-                f"{c.rollbacks} | {c.active_elapsed_s:.2f} | {c.cooldown_wait_s:.2f} | "
+                f"| `{_escape_md_cell(c.case_id)}` | `{_escape_md_cell(c.split)}` | "
+                f"`{_escape_md_cell(c.run_id or '-')}` | `{_escape_md_cell(c.model_id or '-')}` | "
+                f"{passed_display} | `{_escape_md_cell(manifest_display)}` | {qa_display} | "
+                f"{vlm_display} | {c.repair_attempts} | {c.rollbacks} | {c.llm_retries} | "
+                f"{c.tool_failures} | {c.active_elapsed_s:.2f} | {c.cooldown_wait_s:.2f} | "
                 f"{c.peak_vram_mb} | {temp_display} | `{_escape_md_cell(detail)}` |"
+            )
+
+    splits_present: list[str] = []
+    for c in report.cases:
+        if c.split not in splits_present:
+            splits_present.append(c.split)
+
+    if len(splits_present) > 1:
+        lines.extend(
+            [
+                "",
+                "## Split Summary",
+                "",
+                "| Split | Cases | Passed | Pass Rate | Avg QA | Avg VLM |",
+                "|---|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for split_name in splits_present:
+            split_cases = [c for c in report.cases if c.split == split_name]
+            s_total = len(split_cases)
+            s_passed = sum(1 for c in split_cases if c.passed)
+            s_rate = (s_passed / s_total * 100.0) if s_total else 0.0
+            s_avg_qa = sum(c.qa_score for c in split_cases) / s_total if s_total else 0.0
+            s_vlm_vals = [c.vlm_score for c in split_cases if c.vlm_score is not None]
+            s_avg_vlm = (
+                f"{sum(s_vlm_vals) / len(s_vlm_vals):.2f}" if s_vlm_vals else "-"
+            )
+            lines.append(
+                f"| `{_escape_md_cell(split_name)}` | {s_total} | {s_passed} | "
+                f"{s_rate:.1f}% | {s_avg_qa:.2f} | {s_avg_vlm} |"
             )
 
     return "\n".join(lines) + "\n"
@@ -372,6 +544,7 @@ class BenchmarkRunner:
         self,
         model_tier: str | None = None,
         case_ids: list[str] | None = None,
+        splits: Sequence[str] | None = None,
         img23d_backend_override: str | None = None,
         skip_vlm: bool | None = None,
         cases_path: Path | None = None,
@@ -393,7 +566,19 @@ class BenchmarkRunner:
                 raise ValueError(f"Unknown benchmark case ID(s): {missing}")
             selected_cases = [by_id[cid] for cid in case_ids]
         else:
-            selected_cases = all_cases
+            selected_cases = list(all_cases)
+
+        if splits:
+            requested_splits = list(splits)
+            unknown_splits = [s for s in requested_splits if s not in _VALID_SPLITS]
+            if unknown_splits:
+                raise ValueError(f"Unknown benchmark split(s): {unknown_splits}")
+            split_set = set(requested_splits)
+            selected_cases = [c for c in selected_cases if c.split in split_set]
+            if not selected_cases:
+                raise ValueError(
+                    "No benchmark cases match the requested case/split filters"
+                )
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         bench_id = f"bench_{effective_tier}_{stamp}_{uuid.uuid4().hex[:6]}"
@@ -422,6 +607,12 @@ class BenchmarkRunner:
             if total_cases
             else 0.0
         )
+        vlm_scores = [r.vlm_score for r in results if r.vlm_score is not None]
+        avg_vlm_score = (
+            round(sum(vlm_scores) / len(vlm_scores), 2) if vlm_scores else None
+        )
+        total_llm_retries = sum(r.llm_retries for r in results)
+        total_tool_failures = sum(r.tool_failures for r in results)
         total_active_s = round(sum(r.active_elapsed_s for r in results), 3)
         total_cooldown_s = round(sum(r.cooldown_wait_s for r in results), 3)
 
@@ -433,6 +624,9 @@ class BenchmarkRunner:
             cases=results,
             pass_rate=pass_rate,
             avg_qa_score=avg_qa_score,
+            avg_vlm_score=avg_vlm_score,
+            total_llm_retries=total_llm_retries,
+            total_tool_failures=total_tool_failures,
             total_active_s=total_active_s,
             total_cooldown_s=total_cooldown_s,
         )
@@ -460,9 +654,10 @@ class BenchmarkRunner:
         skip_vlm_override: bool | None,
     ) -> BenchmarkCaseResult:
         run_id = f"{bench_id}_{case.case_id}"
-        effective_skip_vlm = (
+        requested_skip_vlm = (
             case.skip_vlm if skip_vlm_override is None else skip_vlm_override
         )
+        effective_skip_vlm = requested_skip_vlm or (not profile.supports_vision)
         pipeline = self._make_pipeline()
         collector = _CaseTelemetryCollector(getattr(pipeline, "gpu_lease", None))
 
@@ -510,72 +705,65 @@ class BenchmarkRunner:
         if manifest is None and store is not None:
             manifest = store.manifest
 
-        qa_score = 0.0
-        vlm_score: int | None = None
-        repair_attempts = 0
-        rollbacks = 0
-        export_path: str | None = None
+        turns: list[ConversationTurn] = []
         conversation_log: str | None = None
-
-        if manifest is not None:
-            if manifest.best_qa_score is not None:
-                qa_score = float(manifest.best_qa_score)
-            if manifest.exports:
-                export_path = manifest.exports.get("glb") or next(
-                    iter(manifest.exports.values())
-                )
-            if manifest.error and error_msg is None:
-                error_msg = manifest.error
-
-            for step in manifest.steps:
-                notes_lower = (step.notes or "").lower()
-                if step.stage == "visual_qa" and step.status == "completed" and step.qa_score is not None:
-                    vlm_score = int(round(step.qa_score))
-                if "repair_" in notes_lower:
-                    repair_attempts += 1
-                if "rolled back" in notes_lower or "rollback" in notes_lower:
-                    rollbacks += 1
-
         if store is not None:
             turns = store.load_turns()
             if turns or store.history_path.is_file():
                 conversation_log = str(store.history_path)
-            turn_repairs = 0
-            turn_rollbacks = 0
-            for turn in turns:
-                collector.record_vram(turn.vram_peak_mb)
-                if turn.stage in ("geo_qa", "visual_qa") and turn.role == "assistant":
-                    turn_repairs += 1
-                summary_lower = turn.prompt_summary.lower()
-                if "rolled back" in summary_lower or "rollback" in summary_lower:
-                    turn_rollbacks += 1
-                if turn.role == "vlm" and turn.qa_score_after is not None and vlm_score is None:
-                    vlm_score = int(round(turn.qa_score_after))
-            repair_attempts = max(repair_attempts, turn_repairs)
-            rollbacks = max(rollbacks, turn_rollbacks)
 
+        telemetry = _extract_run_telemetry(manifest, turns)
+        collector.record_vram(telemetry["peak_turn_vram"])
+        if error_msg is None and telemetry["manifest_error"] is not None:
+            error_msg = telemetry["manifest_error"]
+
+        manifest_status: str = telemetry["manifest_status"]
+        qa_score: float = telemetry["qa_score"]
+        vlm_score: int | None = telemetry["vlm_score"]
+        vlm_passed: bool | None = telemetry["vlm_passed"]
+
+        status_ok = (
+            manifest_status == "completed"
+            if case.require_non_degraded
+            else manifest_status not in ("failed", "running")
+        )
+        vlm_ok = effective_skip_vlm or (
+            vlm_passed is True
+            and (
+                case.min_vlm_score is None
+                or (vlm_score is not None and vlm_score >= case.min_vlm_score)
+            )
+        )
         passed = (
             error_msg is None
             and qa_score >= case.min_qa_score
-            and (manifest is None or manifest.status != "failed")
+            and status_ok
+            and vlm_ok
         )
 
         return BenchmarkCaseResult(
             schema_version=SCHEMA_VERSION,
             case_id=case.case_id,
+            split=case.split,
             run_id=run_id,
             model_tier=effective_tier,
             model_id=profile.model,
             passed=passed,
+            manifest_status=manifest_status,
             qa_score=qa_score,
+            initial_qa_score=telemetry["initial_qa_score"],
+            qa_delta=telemetry["qa_delta"],
             vlm_score=vlm_score,
-            repair_attempts=repair_attempts,
-            rollbacks=rollbacks,
+            vlm_passed=vlm_passed,
+            repair_attempts=telemetry["repair_attempts"],
+            rollbacks=telemetry["rollbacks"],
+            llm_retries=telemetry["llm_retries"],
+            tool_failures=telemetry["tool_failures"],
             active_elapsed_s=active_elapsed_s,
             cooldown_wait_s=cooldown_wait_s,
             peak_vram_mb=collector.peak_vram_mb,
             peak_gpu_temp_c=collector.peak_gpu_temp_c,
-            export_path=export_path,
+            export_path=telemetry["export_path"],
             conversation_log=conversation_log,
             error=error_msg,
         )
@@ -630,6 +818,7 @@ class BenchmarkRunner:
                 backend=backend,
                 detail_backend=case.detail_backend,
                 bare_first=case.bare_first,
+                stylize_input=case.stylize_input,
                 engine=case.target_engine,
                 poly_budget=case.poly_budget_tris,
                 skip_vlm=effective_skip_vlm,
@@ -644,6 +833,7 @@ class BenchmarkRunner:
                 backend=backend,
                 detail_backend=case.detail_backend,
                 bare_first=case.bare_first,
+                stylize_input=case.stylize_input,
                 engine=case.target_engine,
                 poly_budget=case.poly_budget_tris,
                 skip_vlm=effective_skip_vlm,

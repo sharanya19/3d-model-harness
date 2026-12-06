@@ -106,7 +106,7 @@ uv run harness resume <run_id>
 | `harness img23d <image_path>` | Image-to-3D pipeline with productionization, baking, QA, VLM critique, and export (`--backend`, `--detail-backend`, `--bare-first/--no-bare-first`, `--delight`, `--octree-res auto\|256\|384`, `--stylize-input none\|clean_studio\|pixar`, `--model-tier`, `--prompt`, `--engine`, `--poly-budget`, `--skip-vlm`, `--rig`, `--format`, `--config`). |
 | `harness qa <mesh_or_blend_path>` | Standalone deterministic geometric QA + multi-view contact sheet render (`--poly-budget`, `--watertight/--no-watertight`, `--out-dir`, `--config`). |
 | `harness resume <run_id>` | Resumes a saved run from `artifacts/<run_id>/manifest.json` (`--model-tier`, `--skip-vlm/--no-skip-vlm`, `--config`). |
-| `harness bench --model-tier low\|high` | Runs the sequential 3-case evaluation benchmark suite (`--case`, `--img23d-backend`, `--skip-vlm/--no-skip-vlm`, `--cases-path`, `--config`) and writes reports to `benchmarks/results/`. |
+| `harness bench --model-tier low\|high` | Runs the sequential evaluation benchmark suite (`--case`, `--split eval\|holdout`, `--img23d-backend`, `--skip-vlm/--no-skip-vlm`, `--cases-path`, `--config`) with strict non-degraded & VLM pass gating and writes turn-telemetry reports to `benchmarks/results/`. |
 
 ---
 
@@ -127,7 +127,7 @@ uv run --extra dev pytest
 - [python](./python/README.md): External-runtime worker packages (`blender_bridge` JSON-RPC server + sandbox + Tier-1 handlers, and `img23d_worker` one-shot CUDA CLI).
 - [Design Document (`local_3d_production_harness.md`)](./docs/designs/local_3d_production_harness.md): Architecture, v1 model-tier switching (`low`/`high`), bare-first Img23D, `conversations/` + `scratch/` layout, and benchmark design.
 - [Designs Sitemap](./docs/designs/SITEMAP.md): Index of repository design documents.
-- [Benchmark Cases (`cases.toml`)](./benchmarks/cases.toml): Declarative 3-case benchmark suite (`bench_01_procedural_crate`, `bench_02_img23d_bare_prop`, `bench_03_qa_repair_loop`).
+- [Benchmark Cases (`cases.toml`)](./benchmarks/cases.toml): Declarative evaluation benchmark suite (`bench_01_procedural_crate`, `bench_02_img23d_bare_prop`, `bench_03_qa_repair_loop`, `bench_04_img23d_clean_studio`) across `eval` and `holdout` splits.
 - [Hardware Limits & Profiles (`HARDWARE_LIMITS_AND_PROFILES.md`)](./docs/HARDWARE_LIMITS_AND_PROFILES.md): Empirically measured RTX 4050 6 GB telemetry, hard limits, `F:\` isolation, and copy-paste CLI golden recipes.
 - [Lessons Learned (`6e5f1cf8`)](./docs/LESSONS_LEARNED_6e5f1cf8.md): Measured RTX 4050 6 GB VRAM recipes, failure modes, and mandatory design rules from prior production runs.
 

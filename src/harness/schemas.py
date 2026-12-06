@@ -153,6 +153,9 @@ class AgentAction(BaseModel):
     bpy_code: str | None = None
 
 
+StylizeInputMode = Literal["none", "clean_studio", "pixar"]
+
+
 class Img23dRequest(BaseModel):
     """Versioned subprocess request contract for ``img23d_worker/worker.py``."""
 
@@ -165,7 +168,7 @@ class Img23dRequest(BaseModel):
     remove_bg: bool = True
     delight: bool = False
     bare_first: bool = True
-    stylize_input: Literal["none", "clean_studio", "pixar"] = "none"
+    stylize_input: StylizeInputMode = "none"
     octree_res: int = 256
     seed: int = 42
 
@@ -176,7 +179,7 @@ class StylizerRequest(BaseModel):
     schema_version: Literal["1.0"] = SCHEMA_VERSION
     image_path: str
     out_dir: str
-    mode: Literal["none", "clean_studio", "pixar"] = "none"
+    mode: StylizeInputMode = "none"
     prompt: str = ""
     bg_hex: str = "#E5E7EB"
     seed: int = 42
@@ -217,17 +220,21 @@ class BenchmarkCaseSpec(BaseModel):
 
     schema_version: Literal["1.0"] = SCHEMA_VERSION
     case_id: str
+    split: Literal["eval", "holdout"] = "eval"
     mode: Literal["procedural", "img23d", "qa_repair"]
     prompt: str = ""
     image_path: str | None = None
     img23d_backend: str = "triposr"
     detail_backend: str | None = None
+    stylize_input: StylizeInputMode = "none"
     bare_first: bool = True
     target_engine: Literal["gltf_opengl", "unreal_dx", "unity", "godot"] = "gltf_opengl"
     poly_budget_tris: int = 15000
     require_watertight: bool = True
     min_qa_score: float = 80.0
     skip_vlm: bool = True
+    min_vlm_score: int | None = 80
+    require_non_degraded: bool = True
 
 
 class BenchmarkCaseResult(BaseModel):
@@ -235,14 +242,21 @@ class BenchmarkCaseResult(BaseModel):
 
     schema_version: Literal["1.0"] = SCHEMA_VERSION
     case_id: str
+    split: Literal["eval", "holdout"] = "eval"
     run_id: str = ""
     model_tier: str = "low"
     model_id: str = ""
     passed: bool = False
+    manifest_status: str = ""
     qa_score: float = 0.0
+    initial_qa_score: float | None = None
+    qa_delta: float | None = None
     vlm_score: int | None = None
+    vlm_passed: bool | None = None
     repair_attempts: int = 0
     rollbacks: int = 0
+    llm_retries: int = 0
+    tool_failures: int = 0
     active_elapsed_s: float = 0.0
     cooldown_wait_s: float = 0.0
     peak_vram_mb: int = 0
@@ -262,6 +276,9 @@ class BenchmarkReport(BaseModel):
     cases: list[BenchmarkCaseResult] = Field(default_factory=list)
     pass_rate: float = 0.0
     avg_qa_score: float = 0.0
+    avg_vlm_score: float | None = None
+    total_llm_retries: int = 0
+    total_tool_failures: int = 0
     total_active_s: float = 0.0
     total_cooldown_s: float = 0.0
 
