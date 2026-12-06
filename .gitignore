@@ -1,0 +1,30 @@
+# Python / uv environments and caches
+.venv/
+.cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Local Blender & runtime scratch/output directories
+.blender_cfg/
+artifacts/
+scratch/
+conversations/
+inputs/
+benchmarks/results/
+
+# Local model/temp binaries
+*.gguf
+*.bin
+*.safetensors
+*.blend
+*.blend1
+*.glb
+*.fbx
+*.usd
+*.usda
+*.usdc

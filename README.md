@@ -1,0 +1,146 @@
+# Local 3D Asset Production Harness
+
+A deterministic, VRAM-safe Python harness for generating, cleaning, retopologizing, UV-unwrapping, baking, validating, and exporting production-ready 3D assets on a single **6 GB VRAM GPU** (NVIDIA RTX 4050 Laptop GPU) using:
+
+- **Blender 4.3.2 LTS** (headless TCP JSON-RPC daemon in CPU-only mode + short-lived isolated Cycles GPU worker)
+- **Local LLM / VLM via `llama.cpp` (`llama-server.exe`)** with strict GBNF JSON-schema decoding
+- **Local Image-to-3D** (`Hunyuan3D-2mini-paint`, `Hunyuan3D-2mini`, `TripoSR`) via isolated one-shot subprocesses
+
+---
+
+## Architecture Overview
+
+The harness orchestrates a **6-stage finite state machine** (`ProductionPipeline`) coordinated by an exclusive **`GpuLeaseManager`** and `Win32JobObject` process isolation so that **only one CUDA consumer ever occupies VRAM at a time**:
+
+```
+Stage 1: Plan (plan_asset)
+  [GpuLease] -> Coding LLM -> AssetSpec (spec.json) -> stop LLM
+
+Stage 2: Base Generation
+  Route A (procedural_bpy):
+    CPU-only BlenderSupervisor + [GpuLease] Coding LLM loop (AgentAction: tier1_op | exec_bpy | finish)
+  Route B (img23d / hybrid):
+    [GpuLease] -> Img23dRunner one-shot subprocess -> release lease -> import raw mesh into CPU Blender
+
+Stage 3: Productionization
+  CPU Blender: set_units_metric -> normalize_transform_pivot -> cleanup_mesh
+               -> retopo_mesh(keep_highpoly=True, hidden *_highpoly) -> unwrap_pack_uvs -> checkpoint
+  [GpuLease] -> Isolated GPU Blender Cycles: bake_pbr_maps (1 map at a time) -> release lease
+  CPU Blender: optional delight_albedo_cpu -> build_pbr_material
+               -> optional auto_rig_humanoid (when --rig) -> optional hidden LODs
+
+Stage 4: Deterministic Geometric QA & Monotone Repair Loop
+  CPU Blender: validate_qa (excludes *_highpoly & *_LOD*, 0 LLM cost) -> record (score, checkpoint) in RunStore
+  If failed & budget remains: [GpuLease] Coding LLM repair -> apply -> validate_qa
+  Monotone guard: if repair worsens qa.score, auto-rollback to store.best_blend_path
+
+Stage 5: Multi-View Render + VLM Visual Critique Loop (unless --skip-vlm)
+  CPU Blender: render 6 canonical views + macro_detail + wireframe + UV layout -> stitch_contact_sheet (<= 1344x896)
+  [GpuLease] -> VLM (active [models.<tier>] VLM + mmproj, e.g. gemma-4-E2B-it or Qwen2.5-VL-3B) -> VisualCritique -> stop VLM -> release lease
+  If failed & budget remains: Coding LLM repair -> re-validate GeoQA -> re-render
+
+Stage 6: Export & Manifest Finalization
+  Export .glb / .fbx / .usd with engine normal convention (gltf_opengl | unreal_dx | unity | godot)
+  Write artifacts/<run_id>/manifest.json (status: "completed" | "degraded")
+```
+
+### Key Safety Guarantees
+
+- **Zero VRAM Overlap**: `GpuLeaseManager` enforces sequential acquisition with `nvidia-smi` free-VRAM polling (`ModelProfile.min_free_vram_mb`: `2800` for `[models.low]`, `4400` for `[models.high]` / legacy `min_free_vram_llm_mb = 4400`, and `min_free_vram_img23d_mb = 4000`).
+- **Leak-Free Process Teardown**: Every `llama-server.exe`, isolated Cycles `blender.exe`, and `img23d_worker` subprocess is bound to a `Win32JobObject` (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`), guaranteeing immediate GPU memory reclamation even on timeouts or crashes.
+- **CPU-Only Persistent Blender**: The main `BlenderSupervisor` runs with `CUDA_VISIBLE_DEVICES=""` so Blender never holds CUDA contexts while LLMs or Image-to-3D are active.
+- **Hardened `exec_bpy` Sandbox**: Tier-2 Blender scripting validates the Python AST (`bpy`, `bmesh`, `mathutils`, `math`, `itertools` only; no `_`-prefixed attributes, no `os`/`subprocess`/`open`, and `sys.settrace` loop/wall-clock limits).
+- **Monotone QA Gate**: Every repair checkpoint is scored; regressions automatically roll back to the highest-scoring `.blend` checkpoint.
+
+---
+
+## 6 GB VRAM & Disk Tuning Notes
+
+- **Models (tuned for 6 GB RTX 4050 + 32 GB System RAM)**:
+  - **Default `[models.low]` Tier (`default_model_tier = "low"`)**: `gemma-4-E2B-it-Q4_K_M.gguf` + `mmproj-gemma-4-E2B-it-f16.gguf` (`-fa on -ctk q8_0 -ctv q8_0 -c 4096 -ngl 99 --parallel 1`, `min_free_vram_mb = 2800`, `allow_exec_bpy = false`).
+  - **`[models.high]` Tier**: `Qwen2.5-Coder-7B-Instruct-Q4_K_S.gguf` (~4.3–4.5 GB) + `Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf` + `mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf` (~2.5–3.0 GB total) with `-fa on -ctk q8_0 -ctv q8_0 -c 8192 -ngl 26 --parallel 1` (`min_free_vram_mb = 4400`, `allow_exec_bpy = true`). Contact sheets are capped at `<= 1344x896` so image tokens stay comfortably within context.
+  - **Image-to-3D**: `Hunyuan3D-2mini-paint` / `Hunyuan3D-2mini` / `TripoSR` run via `F:\byte-dev-img2-3d\.venv\Scripts\python.exe` with `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` and exit before Cycles baking begins.
+- **Drive Placement**: All models (`F:\models\gguf`), caches (`F:\byte-dev-img2-3d\.cache`), temp files (`F:\tmp`), and run artifacts (`F:\Ai model harness\artifacts`) live on `F:\` to avoid filling `C:\`.
+
+---
+
+## Quickstart
+
+Activate or run with the project's `uv` environment in `F:\Ai model harness`:
+
+```powershell
+# 1. Verify tools, GGUF models, GPU VRAM, RAM, and disk space
+uv run harness doctor
+
+# 2. Generate a 3D asset from a text prompt (procedural / hybrid)
+uv run harness generate "stylized wooden treasure chest with iron bands" `
+  --engine gltf_opengl `
+  --poly-budget 15000 `
+  --format glb
+
+# 3. Generate a production-ready 3D asset from an input image
+uv run harness img23d "F:\Ai model harness\inputs\chair.png" `
+  --prompt "mid-century oak armchair" `
+  --backend hunyuan2mini_paint `
+  --delight `
+  --engine unreal_dx `
+  --poly-budget 12000
+
+# 4. Run standalone geometric QA + contact sheet render on an existing mesh or .blend
+uv run harness qa "F:\Ai model harness\artifacts\run_001\exports\asset.glb" `
+  --poly-budget 15000 `
+  --watertight
+
+# 5. Resume an interrupted or failed run from its last completed stage
+uv run harness resume <run_id>
+```
+
+---
+
+## CLI Reference
+
+| Command | Purpose |
+| --- | --- |
+| `harness doctor` | Checks Blender 4.3.2, `llama-server.exe`, GGUF/`[models.*]` tiers, `conversations/`/`scratch/`/`benchmarks/` dirs, `img23d` venv, GPU VRAM (`nvidia-smi`), system RAM, and `C:\`/`F:\` free space (`--probe-versions`, `--config`). |
+| `harness generate "<prompt>"` | Full 6-stage text-to-3D pipeline (`--model-tier low\|high`, `--engine`, `--poly-budget`, `--skip-vlm`, `--rig`, `--format`, `--config`). |
+| `harness img23d <image_path>` | Image-to-3D pipeline with productionization, baking, QA, VLM critique, and export (`--backend`, `--detail-backend`, `--bare-first/--no-bare-first`, `--delight`, `--model-tier`, `--prompt`, `--engine`, `--poly-budget`, `--skip-vlm`, `--rig`, `--format`, `--config`). |
+| `harness qa <mesh_or_blend_path>` | Standalone deterministic geometric QA + multi-view contact sheet render (`--poly-budget`, `--watertight/--no-watertight`, `--out-dir`, `--config`). |
+| `harness resume <run_id>` | Resumes a saved run from `artifacts/<run_id>/manifest.json` (`--model-tier`, `--skip-vlm/--no-skip-vlm`, `--config`). |
+| `harness bench --model-tier low\|high` | Runs the sequential 3-case evaluation benchmark suite (`--case`, `--img23d-backend`, `--skip-vlm/--no-skip-vlm`, `--cases-path`, `--config`) and writes reports to `benchmarks/results/`. |
+
+---
+
+## Development & Tests
+
+Run the fast, pure-Python unit test suite (no GPU, LLM, or Blender required):
+
+```powershell
+uv run --extra dev pytest
+```
+
+---
+
+## EGM Repository Blueprint
+
+### Subdirectories & System Boundaries
+- [src](./src/README.md): Host-side `harness` package (`ProductionPipeline`, `BenchmarkRunner`, `GpuLeaseManager`, `Win32JobObject`, `RunStore` managing `artifacts/`, `conversations/`, and `scratch/`, `HarnessConfig`/`ModelProfile`, versioned `schemas`, `cli`, and `llm`/`blender`/`img23d` adapters).
+- [python](./python/README.md): External-runtime worker packages (`blender_bridge` JSON-RPC server + sandbox + Tier-1 handlers, and `img23d_worker` one-shot CUDA CLI).
+- [Design Document (`local_3d_production_harness.md`)](./docs/designs/local_3d_production_harness.md): Architecture, v1 model-tier switching (`low`/`high`), bare-first Img23D, `conversations/` + `scratch/` layout, and benchmark design.
+- [Designs Sitemap](./docs/designs/SITEMAP.md): Index of repository design documents.
+- [Benchmark Cases (`cases.toml`)](./benchmarks/cases.toml): Declarative 3-case benchmark suite (`bench_01_procedural_crate`, `bench_02_img23d_bare_prop`, `bench_03_qa_repair_loop`).
+- [Lessons Learned (`6e5f1cf8`)](./docs/LESSONS_LEARNED_6e5f1cf8.md): Measured RTX 4050 6 GB VRAM recipes, failure modes, and mandatory design rules from prior production runs.
+
+### Global Invariants
+- **Single-Consumer GPU Lease (`[src/harness/gpu_lease.py:GpuLeaseManager.acquire]`)**: Only one CUDA workload (`plan_llm`, `img23d`, `img23d_detail`, `base_gen_llm`, `cycles_bake`, `geo_repair_llm`, `vlm_critique`, `visual_repair_llm`) holds VRAM at a time, gated by `nvidia-smi` free-VRAM thresholds (`ModelProfile.min_free_vram_mb` for LLM/VLM) and thermal hysteresis (`82` C max, `68` C cooldown target).
+- **Job-Object Process Teardown (`[src/harness/gpu_lease.py:Win32JobObject]`)**: All spawned `llama-server.exe`, headless `blender.exe`, and `img23d_worker` processes bind to `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+- **Model-Tier & Sandbox Guard (`[src/harness/config.py:HarnessConfig.resolve_model_profile]`, `[src/harness/pipeline.py:ProductionPipeline._apply_agent_action]`, `[python/blender_bridge/sandbox.py:exec_sandboxed_bpy]`)**: `low`/`high` tiers switch via `[src/harness/llm/client.py:LocalLlmClient.start_profile]`; when `ModelProfile.allow_exec_bpy` is `False`, `exec_bpy` is rejected before reaching Blender; when `True`, Tier-2 `exec_bpy` code is AST-validated (`bpy`, `bmesh`, `mathutils`, `math`, `itertools` only; no `_`-prefixed attributes), receives pre-populated `math`/`bpy`/`bmesh`/`mathutils` globals, and runs under a `sys.settrace` deadline.
+- **Authenticated CPU/GPU Blender Split (`[src/harness/blender/supervisor.py:BlenderSupervisor]`, `[python/blender_bridge/bridge.py:BlenderBridgeServer]`, `[python/blender_bridge/ops_mesh.py:_create_backup_object]`, `[python/blender_bridge/ops_bake.py:handle_bake_pbr_maps]`, `[python/blender_bridge/qa_validate.py:_is_excluded_auto_mesh]`)**: The persistent Blender bridge runs with `CUDA_VISIBLE_DEVICES=""`, clears default startup objects on boot (unless `--keep-default-scene` is set), and authenticates 4-byte `<I` length-prefixed JSON-RPC frames with `BLENDER_BRIDGE_TOKEN`; `*_highpoly` backups and `*_LOD*` meshes are tagged and hidden from viewport/render and auto-excluded by `qa_validate.py` and `ops_render.py`, while isolated Cycles bakes temporarily unhide `lowpoly`/`highpoly` and restore visibility in `finally:`.
+- **Rigging, Bare-First & Monotone Checkpoint Gate (`[src/harness/pipeline.py:ProductionPipeline]`, `[python/blender_bridge/ops_mesh.py:handle_import_asset]`, `[src/harness/artifacts.py:RunStore.record_qa]`, `[python/img23d_worker/worker.py:_run_hunyuan_paint]`)**: `auto_rig_humanoid` and rigging checks execute only when `rig=True` (`--rig`); bare-first meshes without vertex colors or custom materials receive a neutral mid-gray `Principled BSDF` via `apply_default_base_color`; `worker.py` resets `torch.set_default_device(None)` around `mmgp.offload.profile` and restores `_run_hunyuan_paint` monkeypatches in `finally:`; repair loops roll back to `store.best_blend_path` whenever a candidate repair lowers `qa.score`.
+- **Turn & Scratch Separation (`[src/harness/artifacts.py:RunStore]`)**: Every run persists `history.jsonl` + `summary.md` under `conversations/<run_id>/` and transient renders, raw Img23D outputs, and temp scripts under `scratch/<run_id>/`, keeping `artifacts/<run_id>/` clean for checkpoints, baked textures, and final exports.
+
+### Global Side Effects
+- Creates and updates run directories under `HarnessConfig.artifacts_dir`, turn logs under `HarnessConfig.conversations_dir`, transient renders/raw meshes/scripts under `HarnessConfig.scratch_dir`, and benchmark reports under `HarnessConfig.benchmarks_dir / "results"`.
+- Spawns local subprocesses (`blender.exe`, `llama-server.exe`, `nvidia-smi`, and `img23d_python`), opens loopback TCP/HTTP sockets, and pins caches/temp files to `F:\` (`F:\tmp`, `<img23d_repo_root>/.cache`).
+
+### System Verification
+- Run: `F:\Ai model harness\.venv\Scripts\python.exe -m pytest tests/ -v`

@@ -1,0 +1,698 @@
+"""One-shot standalone Image-to-3D CLI worker for 6 GB RTX 4050 VRAM isolation.
+
+Executed under ``F:\\byte-dev-img2-3d\\.venv\\Scripts\\python.exe`` as a single-shot
+subprocess so OS process exit guarantees 100% CUDA context & VRAM teardown.
+
+Supports backends:
+  - ``triposr``: TripoSR fp16 fast mesh + vertex colors
+  - ``hunyuan2mini``: Hunyuan3D-2mini via Hunyuan3D-2GP + mmgp low-VRAM profile 4
+  - ``hunyuan2mini_paint``: Hunyuan3D-2mini shape + Hunyuan3D-Paint texture synthesis
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import json
+import os
+import sys
+import time
+import traceback
+import types
+from pathlib import Path
+from typing import Any
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="One-shot Image-to-3D worker with strict cache/VRAM isolation."
+    )
+    parser.add_argument("--image", type=Path, required=True, help="Input image path")
+    parser.add_argument("--out-dir", type=Path, required=True, help="Output directory")
+    parser.add_argument(
+        "--backend",
+        choices=["triposr", "hunyuan2mini", "hunyuan2mini_paint"],
+        default="hunyuan2mini_paint",
+        help="Image-to-3D generation backend",
+    )
+    parser.add_argument(
+        "--remove-bg",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Remove background using cached bria-rmbg.onnx / rembg (default: True)",
+    )
+    parser.add_argument(
+        "--delight",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Run hunyuan3d-delight-v2-0 de-lighting pass for harshly lit photos",
+    )
+    parser.add_argument(
+        "--bare-first",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Generate bare base geometry first before attaching accessories/details",
+    )
+    parser.add_argument(
+        "--octree-res",
+        type=int,
+        choices=[256, 384],
+        default=256,
+        help="Octree / marching-cubes resolution (256 or 384)",
+    )
+    parser.add_argument("--seed", type=int, default=42, help="Random seed")
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(r"F:\byte-dev-img2-3d"),
+        help="Root containing repos/ and .cache/",
+    )
+    parser.add_argument("--profile", type=int, default=4, help="mmgp offload profile")
+    parser.add_argument("--steps", type=int, default=20, help="Diffusion steps")
+    parser.add_argument(
+        "--guidance-scale", type=float, default=5.5, help="CFG guidance scale"
+    )
+    parser.add_argument(
+        "--max-faces", type=int, default=60000, help="Target max faces after reduction"
+    )
+    parser.add_argument(
+        "--texture-size",
+        type=int,
+        default=1024,
+        help="Hunyuan3D-Paint render & texture resolution",
+    )
+    parser.add_argument(
+        "--reserve-vram",
+        type=float,
+        default=2.0,
+        help="GiB of VRAM to reserve for display/OS",
+    )
+    parser.add_argument(
+        "--hard-cap-vram",
+        type=float,
+        default=4.0,
+        help="Hard GiB cap for per-process CUDA allocation",
+    )
+    return parser.parse_args(argv)
+
+
+def configure_environment(repo_root: Path) -> Path:
+    """Force all ML caches and temps off C:\\ onto <repo_root>/.cache and F:\\tmp."""
+    resolved_root = repo_root.resolve()
+    cache_root = resolved_root / ".cache"
+
+    if os.name == "nt" and Path("F:/").exists():
+        tmp_dir = Path(r"F:\tmp")
+    else:
+        tmp_dir = resolved_root / ".tmp"
+
+    for d in (
+        cache_root / "huggingface" / "modules",
+        cache_root / "hy3dgen",
+        cache_root / "torch",
+        cache_root / "u2net",
+        cache_root / "pip",
+        cache_root / "uv",
+        tmp_dir,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    os.environ["HF_HOME"] = str(cache_root / "huggingface")
+    os.environ["HF_MODULES_CACHE"] = str(cache_root / "huggingface" / "modules")
+    os.environ["HY3DGEN_MODELS"] = str(cache_root / "hy3dgen")
+    os.environ["TORCH_HOME"] = str(cache_root / "torch")
+    os.environ["U2NET_HOME"] = str(cache_root / "u2net")
+    os.environ["PIP_CACHE_DIR"] = str(cache_root / "pip")
+    os.environ["UV_CACHE_DIR"] = str(cache_root / "uv")
+    os.environ["TMP"] = str(tmp_dir)
+    os.environ["TEMP"] = str(tmp_dir)
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+    # Fix Windows IPv6 connection reset (WinError 10054) against huggingface.co
+    try:
+        import socket
+        import urllib3.util.connection as urllib3_cn
+
+        urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+    except Exception:
+        pass
+
+    return resolved_root
+
+
+def _enforce_vram_ceiling(
+    torch: Any, reserve_vram_gb: float = 2.0, hard_cap_gb: float = 4.0
+) -> float:
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is required for Image-to-3D generation.")
+    total_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+    allowed_gb = min(hard_cap_gb, max(1.0, total_gb - reserve_vram_gb))
+    frac = min(0.95, allowed_gb / total_gb)
+    torch.cuda.set_per_process_memory_fraction(frac, device=0)
+    print(
+        f"[img23d-worker] VRAM cap={allowed_gb:.2f} GiB / {total_gb:.2f} GiB (frac={frac:.3f})",
+        flush=True,
+    )
+    return frac
+
+
+def _clear_cuda(torch: Any) -> None:
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+
+
+def _install_torchmcubes_shim(torch: Any, np: Any, warnings: list[str]) -> None:
+    """Provide PyMCubes-backed torchmcubes shim when CUDA torchmcubes wheel is absent."""
+    try:
+        import torchmcubes  # noqa: F401
+        return
+    except ImportError:
+        pass
+
+    import mcubes
+
+    shim = types.ModuleType("torchmcubes")
+
+    def marching_cubes(vol: Any, level: float = 0.0) -> tuple[Any, Any]:
+        arr = vol.detach().cpu().float().numpy()
+        verts, faces = mcubes.marching_cubes(arr, float(level))
+        return (
+            torch.from_numpy(verts.astype(np.float32)),
+            torch.from_numpy(faces.astype(np.int64)),
+        )
+
+    shim.marching_cubes = marching_cubes
+    sys.modules["torchmcubes"] = shim
+    warnings.append("Using PyMCubes CPU fallback shim for torchmcubes.")
+
+
+def _replace_property_getter(instance: Any, property_name: str, new_getter: Any) -> Any:
+    original_class = instance.__class__
+    original_property = getattr(original_class, property_name)
+    custom_class = type(f"Custom{original_class.__name__}", (original_class,), {})
+    setattr(custom_class, property_name, property(new_getter, original_property.fset))
+    instance.__class__ = custom_class
+    return instance
+
+
+def _remove_background(
+    image_path: Path,
+    out_dir: Path,
+    stem: str,
+    np: Any,
+    Image: Any,
+    warnings: list[str],
+) -> tuple[Any, Path]:
+    """Run background removal via cached bria-rmbg.onnx (or preserve existing alpha)."""
+    raw_img = Image.open(image_path)
+    if raw_img.mode == "RGBA":
+        alpha = np.asarray(raw_img)[:, :, 3]
+        if int(alpha.min()) < 250:
+            cutout_path = out_dir / f"{stem}_cutout.png"
+            raw_img.save(cutout_path, format="PNG")
+            warnings.append("Input image already contained alpha channel; skipped rembg.")
+            return raw_img, cutout_path
+
+    import rembg
+
+    session = None
+    try:
+        session = rembg.new_session("bria-rmbg")
+    except Exception as exc:
+        warnings.append(f"bria-rmbg session unavailable ({exc}); falling back to u2net.")
+        session = rembg.new_session("u2net")
+
+    try:
+        fg_rgba = rembg.remove(
+            raw_img.convert("RGB"),
+            session=session,
+            bgcolor=[255, 255, 255, 0],
+        ).convert("RGBA")
+    finally:
+        del session
+        gc.collect()
+
+    cutout_path = out_dir / f"{stem}_cutout.png"
+    fg_rgba.save(cutout_path, format="PNG")
+    return fg_rgba, cutout_path
+
+
+def _ensure_hy3dgen_on_path(repo_root: Path) -> Path:
+    hy_repo = repo_root / "repos" / "Hunyuan3D-2GP"
+    if not hy_repo.is_dir():
+        raise FileNotFoundError(f"Hunyuan3D-2GP repo not found at {hy_repo}")
+    if str(hy_repo) not in sys.path:
+        sys.path.insert(0, str(hy_repo))
+    return hy_repo
+
+
+def _run_standalone_delight(
+    rgba_img: Any,
+    repo_root: Path,
+    profile: int,
+    torch: Any,
+    np: Any,
+    Image: Any,
+    warnings: list[str],
+) -> tuple[Any, float]:
+    """Run hunyuan3d-delight-v2-0 as a standalone pass for TripoSR or shape-only runs."""
+    _ensure_hy3dgen_on_path(repo_root)
+    import huggingface_hub
+    from mmgp import offload
+    from hy3dgen.texgen.utils.dehighlight_utils import Light_Shadow_Remover
+
+    model_path = huggingface_hub.snapshot_download(
+        repo_id="tencent/Hunyuan3D-2",
+        allow_patterns=["hunyuan3d-delight-v2-0/*"],
+    )
+    delight_path = os.path.join(model_path, "hunyuan3d-delight-v2-0")
+
+    class _DelightConfig:
+        def __init__(self, ckpt_path: str) -> None:
+            self.device = "cpu"
+            self.light_remover_ckpt_path = ckpt_path
+
+    torch.cuda.reset_peak_memory_stats()
+    torch.set_default_device(None)
+    remover = Light_Shadow_Remover(_DelightConfig(delight_path))
+    pipe = offload.extract_models("delight_worker", remover)
+    offload_kwargs: dict[str, Any] = {}
+    if profile not in (1, 3):
+        offload_kwargs["budgets"] = {"*": 2200}
+    offload.profile(pipe, profile_no=profile, verboseLevel=1, **offload_kwargs)
+
+    orig_size = rgba_img.size
+    orig_alpha = rgba_img.convert("RGBA").split()[3]
+    try:
+        delighted_rgb = remover(rgba_img).convert("RGB").resize(
+            orig_size, Image.Resampling.LANCZOS
+        )
+        delighted_rgba = Image.merge("RGBA", (*delighted_rgb.split(), orig_alpha))
+        peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+    except Exception as exc:
+        warnings.append(f"Standalone delight pass failed ({exc}); using original image.")
+        delighted_rgba = rgba_img
+        peak_mb = 0.0
+    finally:
+        torch.set_default_device(None)
+        del remover, pipe
+        _clear_cuda(torch)
+
+    return delighted_rgba, peak_mb
+
+
+def _run_triposr(
+    rgba_img: Any,
+    out_dir: Path,
+    stem: str,
+    repo_root: Path,
+    mc_resolution: int,
+    torch: Any,
+    np: Any,
+    trimesh: Any,
+    Image: Any,
+    warnings: list[str],
+) -> tuple[Path, float]:
+    triposr_repo = repo_root / "repos" / "TripoSR"
+    if not triposr_repo.is_dir():
+        raise FileNotFoundError(f"TripoSR repo not found at {triposr_repo}")
+    if str(triposr_repo) not in sys.path:
+        sys.path.insert(0, str(triposr_repo))
+
+    _install_torchmcubes_shim(torch, np, warnings)
+
+    from tsr.system import TSR
+    from tsr.utils import resize_foreground
+
+    torch.cuda.reset_peak_memory_stats()
+    model = TSR.from_pretrained(
+        "stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt"
+    )
+    model.renderer.set_chunk_size(8192)
+    model.half()
+    model.to("cuda:0")
+
+    fg = resize_foreground(rgba_img.convert("RGBA"), 0.85)
+    fg_np = np.array(fg).astype(np.float32) / 255.0
+    fg_rgb = fg_np[:, :, :3] * fg_np[:, :, 3:4] + (1.0 - fg_np[:, :, 3:4]) * 0.5
+    proc_img = Image.fromarray((fg_rgb * 255.0).astype(np.uint8))
+
+    try:
+        with torch.no_grad():
+            with torch.amp.autocast("cuda", enabled=True, dtype=torch.float16):
+                scene_codes = model([proc_img], device="cuda:0")
+                meshes = model.extract_mesh(
+                    scene_codes, has_vertex_color=True, resolution=mc_resolution
+                )
+        mesh = meshes[0]
+        # Rotate TripoSR Z-up/Y-forward into standard GLB Y-up (+Z front)
+        mesh.apply_transform(
+            trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0])
+        )
+        out_glb = out_dir / f"{stem}_triposr.glb"
+        mesh.export(out_glb)
+        peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+    finally:
+        del model
+        _clear_cuda(torch)
+
+    return out_glb, peak_mb
+
+
+def _run_hunyuan2mini(
+    rgba_img: Any,
+    out_dir: Path,
+    stem: str,
+    repo_root: Path,
+    *,
+    profile: int,
+    steps: int,
+    guidance_scale: float,
+    octree_res: int,
+    max_faces: int,
+    seed: int,
+    output_suffix: str,
+    torch: Any,
+) -> tuple[Path, float]:
+    _ensure_hy3dgen_on_path(repo_root)
+    from mmgp import offload
+    from hy3dgen.shapegen import (
+        DegenerateFaceRemover,
+        FaceReducer,
+        FloaterRemover,
+        Hunyuan3DDiTFlowMatchingPipeline,
+    )
+    from hy3dgen.shapegen.pipelines import export_to_trimesh
+
+    torch.cuda.reset_peak_memory_stats()
+    torch.set_default_device("cpu")
+    i23d_worker = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+        "tencent/Hunyuan3D-2mini",
+        subfolder="hunyuan3d-dit-v2-mini",
+        use_safetensors=True,
+        variant="fp16",
+        dtype=torch.float16,
+        device="cpu",
+    )
+    _replace_property_getter(i23d_worker, "_execution_device", lambda self: "cuda")
+    pipe = offload.extract_models("i23d_worker", i23d_worker)
+    offload_kwargs: dict[str, Any] = {}
+    if profile < 5:
+        offload_kwargs["pinnedMemory"] = "i23d_worker/model"
+    if profile not in (1, 3):
+        offload_kwargs["budgets"] = {"*": 2200}
+    offload.default_verboseLevel = 1
+    offload.profile(pipe, profile_no=profile, verboseLevel=1, **offload_kwargs)
+
+    try:
+        generator = torch.Generator().manual_seed(seed)
+        outputs = i23d_worker(
+            image=rgba_img,
+            num_inference_steps=steps,
+            guidance_scale=guidance_scale,
+            generator=generator,
+            octree_resolution=octree_res,
+            num_chunks=20000,
+            mc_algo="mc",
+            output_type="mesh",
+        )
+        mesh = export_to_trimesh(outputs)[0]
+        mesh = FloaterRemover()(mesh)
+        mesh = DegenerateFaceRemover()(mesh)
+        mesh = FaceReducer()(mesh, max_facenum=max_faces)
+
+        out_glb = out_dir / f"{stem}{output_suffix}"
+        mesh.export(out_glb)
+        peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+    finally:
+        torch.set_default_device(None)
+        del i23d_worker, pipe
+        _clear_cuda(torch)
+
+    return out_glb, peak_mb
+
+
+def _run_hunyuan_paint(
+    base_glb: Path,
+    rgba_img: Any,
+    out_dir: Path,
+    stem: str,
+    repo_root: Path,
+    *,
+    delight: bool,
+    profile: int,
+    texture_size: int,
+    torch: Any,
+    np: Any,
+    trimesh: Any,
+    Image: Any,
+) -> tuple[Path, list[Path], float]:
+    _ensure_hy3dgen_on_path(repo_root)
+    import huggingface_hub
+    from diffusers import DiffusionPipeline
+    from mmgp import offload
+    import hy3dgen.texgen.pipelines as _tex_pipes
+    from hy3dgen.texgen.pipelines import Hunyuan3DPaintPipeline, Hunyuan3DTexGenConfig
+
+    _orig_from_pretrained = DiffusionPipeline.from_pretrained.__func__
+
+    @classmethod
+    def _trusted_from_pretrained(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        if "custom_pipeline" in kwargs:
+            kwargs.setdefault("trust_remote_code", True)
+        return _orig_from_pretrained(cls, *args, **kwargs)
+
+    DiffusionPipeline.from_pretrained = _trusted_from_pretrained
+
+    _orig_torch_load = torch.load
+
+    def _safetensors_fallback_load(f: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            isinstance(f, (str, os.PathLike))
+            and str(f).endswith("diffusion_pytorch_model.bin")
+            and not os.path.exists(f)
+        ):
+            st_path = str(f)[:-4] + ".safetensors"
+            if os.path.exists(st_path):
+                from safetensors.torch import load_file
+
+                return load_file(st_path, device="cpu")
+        return _orig_torch_load(f, *args, **kwargs)
+
+    torch.load = _safetensors_fallback_load
+
+    class _PassthroughDelight:
+        def __init__(self, _cfg: Any) -> None:
+            pass
+
+        def __call__(self, image: Any) -> Any:
+            if image.mode == "RGBA":
+                arr = np.array(image).astype(np.float32) / 255.0
+                rgb = arr[:, :, :3] * arr[:, :, 3:4] + (1.0 - arr[:, :, 3:4])
+                return Image.fromarray((rgb * 255.0).astype(np.uint8), "RGB")
+            return image.convert("RGB")
+
+    texgen_worker = None
+    pipe = None
+    texture_paths: list[Path] = []
+    try:
+        # Ensure default device is CPU (not leaked 'cuda' from prior mmgp.offload.profile)
+        # so EulerAncestralDiscreteScheduler.__init__ builds alphas_cumprod on CPU.
+        torch.set_default_device(None)
+        torch.cuda.reset_peak_memory_stats()
+        model_path = huggingface_hub.snapshot_download(
+            repo_id="tencent/Hunyuan3D-2",
+            allow_patterns=["hunyuan3d-delight-v2-0/*", "hunyuan3d-paint-v2-0/*"],
+            ignore_patterns=[
+                "hunyuan3d-paint-v2-0/unet/*.bin",
+                "hunyuan3d-paint-v2-0/vae/*.bin",
+            ],
+        )
+        delight_path = os.path.join(model_path, "hunyuan3d-delight-v2-0")
+        paint_path = os.path.join(model_path, "hunyuan3d-paint-v2-0")
+
+        cfg = Hunyuan3DTexGenConfig(delight_path, paint_path)
+        cfg.render_size = texture_size
+        cfg.texture_size = texture_size
+
+        _orig_delight = _tex_pipes.Light_Shadow_Remover
+        if not delight:
+            _tex_pipes.Light_Shadow_Remover = _PassthroughDelight
+
+        prev_dtype = torch.get_default_dtype()
+        torch.set_default_dtype(torch.float16)
+        try:
+            texgen_worker = Hunyuan3DPaintPipeline(cfg)
+        finally:
+            torch.set_default_dtype(prev_dtype)
+            _tex_pipes.Light_Shadow_Remover = _orig_delight
+
+        pipe = offload.extract_models("texgen_worker", texgen_worker)
+        texgen_worker.models["multiview_model"].pipeline.vae.use_slicing = True
+        offload_kwargs: dict[str, Any] = {}
+        if profile not in (1, 3):
+            offload_kwargs["budgets"] = {"*": 2200}
+        offload.default_verboseLevel = 1
+        offload.profile(pipe, profile_no=profile, verboseLevel=1, **offload_kwargs)
+
+        mesh = trimesh.load(base_glb, force="mesh")
+        textured_mesh = texgen_worker(mesh, rgba_img.convert("RGBA"))
+
+        out_painted = out_dir / f"{stem}_hunyuan2mini_painted.glb"
+        textured_mesh.export(out_painted)
+
+        albedo_path = out_dir / f"{stem}_albedo_{texture_size}.png"
+        tex_img = getattr(getattr(textured_mesh.visual, "material", None), "image", None)
+        if tex_img is not None:
+            if not isinstance(tex_img, Image.Image):
+                tex_img = Image.fromarray(np.asarray(tex_img).astype(np.uint8))
+            tex_img.convert("RGB").save(albedo_path)
+            texture_paths.append(albedo_path)
+
+        peak_mb = torch.cuda.max_memory_allocated() / (1024**2)
+    finally:
+        torch.set_default_device(None)
+        DiffusionPipeline.from_pretrained = _orig_from_pretrained
+        torch.load = _orig_torch_load
+        del texgen_worker, pipe
+        _clear_cuda(torch)
+
+    return out_painted, texture_paths, peak_mb
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    t_start = time.time()
+
+    image_path = args.image.resolve()
+    if not image_path.is_file():
+        raise FileNotFoundError(f"Input image not found: {image_path}")
+
+    out_dir = args.out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    repo_root = configure_environment(args.repo_root)
+
+    import numpy as np
+    import torch
+    import trimesh
+    from PIL import Image
+
+    warnings: list[str] = []
+    print(
+        f"[img23d-worker] backend={args.backend} bare_first={args.bare_first} "
+        f"octree_res={args.octree_res} seed={args.seed}",
+        flush=True,
+    )
+    _enforce_vram_ceiling(
+        torch, reserve_vram_gb=args.reserve_vram, hard_cap_gb=args.hard_cap_vram
+    )
+
+    stem = image_path.stem
+    cutout_path: Path | None = None
+    if args.remove_bg:
+        rgba_img, cutout_path = _remove_background(
+            image_path, out_dir, stem, np, Image, warnings
+        )
+    else:
+        rgba_img = Image.open(image_path).convert("RGBA")
+
+    peak_vram_mb = 0.0
+    texture_paths: list[Path] = []
+
+    if args.delight and args.backend in ("triposr", "hunyuan2mini"):
+        rgba_img, delight_peak = _run_standalone_delight(
+            rgba_img, repo_root, args.profile, torch, np, Image, warnings
+        )
+        peak_vram_mb = max(peak_vram_mb, delight_peak)
+
+    if args.backend == "triposr":
+        mesh_path, stage_peak = _run_triposr(
+            rgba_img,
+            out_dir,
+            stem,
+            repo_root,
+            args.octree_res,
+            torch,
+            np,
+            trimesh,
+            Image,
+            warnings,
+        )
+        peak_vram_mb = max(peak_vram_mb, stage_peak)
+
+    elif args.backend == "hunyuan2mini":
+        mesh_path, stage_peak = _run_hunyuan2mini(
+            rgba_img,
+            out_dir,
+            stem,
+            repo_root,
+            profile=args.profile,
+            steps=args.steps,
+            guidance_scale=args.guidance_scale,
+            octree_res=args.octree_res,
+            max_faces=args.max_faces,
+            seed=args.seed,
+            output_suffix="_hunyuan2mini.glb",
+            torch=torch,
+        )
+        peak_vram_mb = max(peak_vram_mb, stage_peak)
+
+    else:  # hunyuan2mini_paint
+        base_glb, shape_peak = _run_hunyuan2mini(
+            rgba_img,
+            out_dir,
+            stem,
+            repo_root,
+            profile=args.profile,
+            steps=args.steps,
+            guidance_scale=args.guidance_scale,
+            octree_res=args.octree_res,
+            max_faces=args.max_faces,
+            seed=args.seed,
+            output_suffix="_hunyuan2mini_base.glb",
+            torch=torch,
+        )
+        peak_vram_mb = max(peak_vram_mb, shape_peak)
+
+        try:
+            mesh_path, texture_paths, paint_peak = _run_hunyuan_paint(
+                base_glb,
+                rgba_img,
+                out_dir,
+                stem,
+                repo_root,
+                delight=args.delight,
+                profile=args.profile,
+                texture_size=args.texture_size,
+                torch=torch,
+                np=np,
+                trimesh=trimesh,
+                Image=Image,
+            )
+            peak_vram_mb = max(peak_vram_mb, paint_peak)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            warnings.append(
+                f"Hunyuan3D-Paint failed ({exc}); returning untextured base mesh."
+            )
+            mesh_path = base_glb
+
+    elapsed_s = round(time.time() - t_start, 3)
+    result = {
+        "schema_version": "1.0",
+        "mesh_path": str(mesh_path),
+        "texture_paths": [str(p) for p in texture_paths],
+        "cutout_path": str(cutout_path) if cutout_path is not None else None,
+        "backend": args.backend,
+        "elapsed_s": elapsed_s,
+        "peak_vram_mb": round(peak_vram_mb, 1),
+        "warnings": warnings,
+    }
+    print(f"IMG23D_RESULT {json.dumps(result)}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

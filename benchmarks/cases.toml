@@ -1,0 +1,42 @@
+# Minimal expandable 3-case evaluation benchmark suite for the 3D asset production harness.
+# Append additional [[cases]] entries to expand coverage without modifying Python code.
+
+schema_version = "1.0"
+
+[[cases]]
+schema_version = "1.0"
+case_id = "bench_01_procedural_crate"
+mode = "procedural"
+prompt = "weathered wooden crate with iron corner brackets"
+bare_first = true
+target_engine = "gltf_opengl"
+poly_budget_tris = 4000
+require_watertight = true
+min_qa_score = 80.0
+skip_vlm = true
+
+[[cases]]
+schema_version = "1.0"
+case_id = "bench_02_img23d_bare_prop"
+mode = "img23d"
+prompt = "bare prop reconstructed from reference image"
+image_path = 'F:\byte-dev-img2-3d\inputs\byte_rembg.png'
+img23d_backend = "triposr"
+bare_first = true
+target_engine = "gltf_opengl"
+poly_budget_tris = 15000
+require_watertight = false
+min_qa_score = 75.0
+skip_vlm = true
+
+[[cases]]
+schema_version = "1.0"
+case_id = "bench_03_qa_repair_loop"
+mode = "qa_repair"
+prompt = "Repair unapplied scale, flipped normals, loose vertices, and missing UV map"
+bare_first = true
+target_engine = "gltf_opengl"
+poly_budget_tris = 4000
+require_watertight = true
+min_qa_score = 85.0
+skip_vlm = true

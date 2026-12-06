@@ -1,0 +1,49 @@
+workspace_dir = 'F:\Ai model harness'
+artifacts_dir = 'F:\Ai model harness\artifacts'
+conversations_dir = 'F:\Ai model harness\conversations'
+scratch_dir = 'F:\Ai model harness\scratch'
+benchmarks_dir = 'F:\Ai model harness\benchmarks'
+blender_exe = 'C:\Users\sharanya\Desktop\Nikesh\byte-dev-blender-mcp\tools\blender\blender.exe'
+blender_cfg_dir = 'F:\Ai model harness\.blender_cfg'
+llama_server_exe = 'F:\tools\llama.cpp\llama-server.exe'
+models_dir = 'F:\models\gguf'
+coder_model = 'F:\models\gguf\Qwen2.5-Coder-7B-Instruct-Q4_K_S.gguf'
+vlm_model = 'F:\models\gguf\Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf'
+vlm_mmproj = 'F:\models\gguf\mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf'
+img23d_python = 'F:\byte-dev-img2-3d\.venv\Scripts\python.exe'
+img23d_repo_root = 'F:\byte-dev-img2-3d'
+vram_budget_mb = 5300
+min_free_vram_llm_mb = 4400
+min_free_vram_img23d_mb = 4000
+default_engine = "gltf_opengl"
+default_model_tier = "low"
+default_img23d_backend = "hunyuan2mini_paint"
+detail_img23d_backend = "triposr"
+max_bpy_syntax_retries = 3
+max_geo_qa_repairs = 4
+max_visual_qa_repairs = 3
+max_total_wall_time_s = 900
+
+[models.low]
+name = "low"
+backend = "llama_server"
+model = 'F:\models\gguf\gemma-4-E2B-it-Q4_K_M.gguf'
+vlm_model = 'F:\models\gguf\gemma-4-E2B-it-Q4_K_M.gguf'
+vlm_mmproj = 'F:\models\gguf\mmproj-gemma-4-E2B-it-f16.gguf'
+supports_vision = true
+ctx_size = 4096
+ngl = 99
+min_free_vram_mb = 2800
+allow_exec_bpy = false
+
+[models.high]
+name = "high"
+backend = "llama_server"
+model = 'F:\models\gguf\Qwen2.5-Coder-7B-Instruct-Q4_K_S.gguf'
+vlm_model = 'F:\models\gguf\Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf'
+vlm_mmproj = 'F:\models\gguf\mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf'
+supports_vision = true
+ctx_size = 8192
+ngl = 26
+min_free_vram_mb = 4400
+allow_exec_bpy = true
