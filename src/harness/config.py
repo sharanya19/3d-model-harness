@@ -29,6 +29,18 @@ class ModelProfile(BaseModel):
     allow_exec_bpy: bool = True
 
 
+class StylizerConfig(BaseModel):
+    """Configuration for optional input stylization (``--stylize-input pixar``)."""
+
+    pixar_backend: Literal["external_cmd", "local_diffusers", "clean_studio_fallback"] = (
+        "external_cmd"
+    )
+    external_cmd: str | None = None
+    local_model_dir: Path | None = None
+    fallback_to_clean_studio: bool = True
+    min_free_vram_mb: int = 3800
+
+
 class HarnessConfig(BaseModel):
     """Runtime configuration loaded from ``harness.toml`` and ``HARNESS_*`` env vars."""
 
@@ -61,6 +73,7 @@ class HarnessConfig(BaseModel):
     max_total_wall_time_s: int = 900
     ollama_url: str | None = None
     models: dict[str, ModelProfile] = Field(default_factory=dict)
+    stylizer: StylizerConfig = Field(default_factory=StylizerConfig)
 
     def resolve_model_profile(self, tier: str | None = None) -> ModelProfile:
         """Resolve a configured ``ModelProfile`` by tier, falling back to legacy fields."""

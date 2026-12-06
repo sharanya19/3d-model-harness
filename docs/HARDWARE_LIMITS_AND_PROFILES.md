@@ -45,6 +45,7 @@ All values below are measured on this RTX 4050 Laptop (6 GB VRAM) + Windows 11 h
 * **Run 1 (`20261206_082603_20421c` — `byte_ref.jpg` stylized female A-pose character)**: `high` tier, `hunyuan2mini_paint`, `bare_first=True`, `qa_score=80.28`, `vlm_score=80`, `2254 MB` peak Img23D VRAM (`155.87s` base gen), `female_character.glb` exported.
 * **Run 2 (`20261206_102619_e0dd5c` — `dev_head_ref.jpg` stylized male head bust)**: `high` tier, `hunyuan2mini_paint`, `bare_first=True`, `543.1s` total (`152.33s` base gen, `2253.8 MiB` peak VRAM), `qa_score=81.78`, `vlm_score=81`, `male_head_bust.glb` (`18,720,172 bytes`), `0 MiB` VRAM at `62°C` post-run.
 * **Run 3 (`20261206_103631_9d34a5` — `kurta_portrait_ref.jpg` indoor portrait)**: `high` tier, `hunyuan2mini_paint`, `delight=True`, `bare_first=True`, `293.4s` total (`162.05s` base gen, `2253.8 MiB` peak VRAM), `qa_score=79.72`, `vlm_score=79`, `young_indian_man.glb` (`7,836,300 bytes`), `0 MiB` VRAM at `63°C` post-run.
+* **Run 4 (`20261206_110859_42f871` — `kurta_pixar_ref.jpg` Pixar A-pose A/B comparison)**: `high` tier, `hunyuan2mini_paint`, `octree=256`, `bare_first=True`, `339.8s` total (`184.01s` base gen, `2254 MB` peak VRAM), `qa_score=92.92` (`+13.20` over raw photo Run 3 `79.72`; exact `25,000` tris, `0` degenerate faces, `0` duplicate vertex clusters, `0` dimension violations), `vlm_score=92` (`+13` over Run 3 `79`), `young_indian_man.glb` (`9,967,076 bytes`), `0 MiB` VRAM at `64°C` post-run.
 
 ---
 
@@ -100,10 +101,20 @@ For clean studio-lit character turnarounds (such as A-pose character sheets), ru
   --poly-budget 25000
 ```
 
-### Recipe 4 — Cluttered Real-World Photo (`--stylize-input clean_studio --delight`)
-For real-world indoor photos with directional shadows or background objects, enable deterministic CPU cutout hygiene + contrast leveling (`--stylize-input clean_studio`) alongside `--delight`:
+### Recipe 4 — Cluttered Real-World Photo (`--stylize-input pixar` or `clean_studio --delight`)
+For real-world indoor photos with directional shadows or background clutter, use `--stylize-input pixar` with a configured `[stylizer]` backend in `harness.toml` (`external_cmd` or `local_model_dir` for `local_diffusers`), matching the verified A-pose studio turnaround input that lifted `kurta_portrait` from GeoQA `79.72` / VLM `79` (`20261206_103631_9d34a5`) to GeoQA `92.92` / VLM `92` (`20261206_110859_42f871`). When `[stylizer]` is unconfigured and `fallback_to_clean_studio = true` (default), `--stylize-input pixar` automatically falls back to CPU `clean_studio`:
 
 ```powershell
+# With [stylizer].external_cmd or [stylizer].local_model_dir configured in harness.toml:
+& "F:\Ai model harness\.venv\Scripts\harness.exe" img23d "F:\Ai model harness\inputs\kurta_portrait_ref.jpg" `
+  --prompt "3D character of a young Indian man in a cream and gold patterned kurta with curly dark hair and light beard" `
+  --backend hunyuan2mini_paint `
+  --stylize-input pixar `
+  --bare-first `
+  --model-tier high `
+  --poly-budget 25000
+
+# Zero-VRAM CPU studio cleanup + delighting directly:
 & "F:\Ai model harness\.venv\Scripts\harness.exe" img23d "F:\Ai model harness\inputs\kurta_portrait_ref.jpg" `
   --prompt "3D character of a young Indian man seated in a cream and gold patterned kurta with curly dark hair, light beard, and wristwatch, clean production topology and matte fabric/skin PBR" `
   --backend hunyuan2mini_paint `

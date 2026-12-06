@@ -55,9 +55,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--stylize-input",
-        choices=["none", "clean_studio"],
+        choices=["none", "clean_studio", "pixar"],
         default="none",
-        help="Optional 0-VRAM CPU cleanup/studio leveling pass before 3D generation",
+        help="Optional pre-3D stylization/cleanup mode (none, clean_studio, or pixar)",
+    )
+    parser.add_argument(
+        "--stylize-only",
+        action="store_true",
+        default=False,
+        help="Run input stylization only and emit STYLIZER_RESULT JSON without 3D generation",
+    )
+    parser.add_argument(
+        "--stylize-model-dir",
+        type=Path,
+        default=None,
+        help="Optional local diffusers checkpoint directory for --stylize-input pixar",
     )
     parser.add_argument(
         "--octree-res",
@@ -879,11 +891,9 @@ def main(argv: list[str] | None = None) -> int:
     warnings: list[str] = []
     print(
         f"[img23d-worker] backend={args.backend} bare_first={args.bare_first} "
-        f"stylize_input={args.stylize_input} octree_res={args.octree_res} seed={args.seed}",
+        f"stylize_input={args.stylize_input} stylize_only={args.stylize_only} "
+        f"octree_res={args.octree_res} seed={args.seed}",
         flush=True,
-    )
-    _enforce_vram_ceiling(
-        torch, reserve_vram_gb=args.reserve_vram, hard_cap_gb=args.hard_cap_vram
     )
 
     stem = image_path.stem
@@ -895,7 +905,81 @@ def main(argv: list[str] | None = None) -> int:
     else:
         rgba_img = Image.open(image_path).convert("RGBA")
 
-    if args.stylize_input == "clean_studio":
+    effective_stylize = args.stylize_input
+    if effective_stylize == "pixar" and (
+        args.stylize_model_dir is None or not args.stylize_model_dir.exists()
+    ):
+        warnings.append(
+            "Requested --stylize-input pixar without an existing --stylize-model-dir; "
+            "falling back to CPU clean_studio stylization."
+        )
+        effective_stylize = "clean_studio"
+
+    if args.stylize_only:
+        stylize_peak = 0.0
+        backend_used = "clean_studio_fallback" if args.stylize_input == "pixar" else "worker_clean_studio"
+        if effective_stylize == "pixar" and args.stylize_model_dir is not None:
+            try:
+                _enforce_vram_ceiling(
+                    torch, reserve_vram_gb=args.reserve_vram, hard_cap_gb=args.hard_cap_vram
+                )
+                from diffusers import AutoPipelineForImage2Image
+
+                torch.set_default_device(None)
+                torch.cuda.reset_peak_memory_stats()
+                pipe = AutoPipelineForImage2Image.from_pretrained(
+                    str(args.stylize_model_dir),
+                    torch_dtype=torch.float16,
+                )
+                pipe.enable_model_cpu_offload()
+                studio_in = composite_studio_rgb(rgba_img, np_mod=np, Image_mod=Image)
+                gen = torch.Generator().manual_seed(args.seed)
+                out_rgb = pipe(
+                    prompt=(
+                        "Stylized 3D Pixar-inspired character in centered front A-pose, "
+                        "flat #E5E7EB studio background, soft neutral lighting"
+                    ),
+                    image=studio_in,
+                    strength=0.45,
+                    generator=gen,
+                ).images[0]
+                stylize_peak = torch.cuda.max_memory_allocated() / (1024**2)
+                rgba_img = out_rgb.convert("RGBA")
+                backend_used = "local_diffusers"
+                del pipe
+                _clear_cuda(torch)
+            except Exception as exc:
+                warnings.append(
+                    f"Local diffusers stylizer failed ({exc}); falling back to CPU clean_studio."
+                )
+                rgba_img = apply_clean_studio_stylization(
+                    rgba_img, np_mod=np, Image_mod=Image
+                )
+                backend_used = "clean_studio_fallback"
+        elif effective_stylize in ("clean_studio", "pixar"):
+            rgba_img = apply_clean_studio_stylization(
+                rgba_img, np_mod=np, Image_mod=Image
+            )
+
+        out_stylized = out_dir / f"{stem}_pixar.png"
+        rgba_img.save(out_stylized, format="PNG")
+        stylizer_payload = {
+            "schema_version": "1.0",
+            "output_image_path": str(out_stylized),
+            "mode": "pixar" if backend_used == "local_diffusers" else effective_stylize,
+            "backend": backend_used,
+            "elapsed_s": round(time.time() - t_start, 3),
+            "peak_vram_mb": round(stylize_peak, 1),
+            "warnings": warnings,
+        }
+        print(f"STYLIZER_RESULT {json.dumps(stylizer_payload)}", flush=True)
+        return 0
+
+    _enforce_vram_ceiling(
+        torch, reserve_vram_gb=args.reserve_vram, hard_cap_gb=args.hard_cap_vram
+    )
+
+    if effective_stylize in ("clean_studio", "pixar"):
         rgba_img = apply_clean_studio_stylization(rgba_img, np_mod=np, Image_mod=Image)
         if cutout_path is not None:
             rgba_img.save(cutout_path, format="PNG")

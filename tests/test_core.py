@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from harness.artifacts import RunStore
-from harness.config import HarnessConfig, ModelProfile, load_config
+from harness.config import HarnessConfig, ModelProfile, StylizerConfig, load_config
 from harness.gpu_lease import (
     GpuLeaseManager,
     Win32JobObject,
@@ -28,6 +28,8 @@ from harness.schemas import (
     ConversationTurn,
     Img23dRequest,
     QaReport,
+    StylizerRequest,
+    StylizerResult,
     VisualCritique,
     flatten_json_schema,
 )
@@ -52,6 +54,8 @@ class TestFlattenJsonSchema:
             VisualCritique,
             AgentAction,
             Img23dRequest,
+            StylizerRequest,
+            StylizerResult,
             ConversationTurn,
             BenchmarkCaseSpec,
             BenchmarkCaseResult,
@@ -75,12 +79,18 @@ class TestFlattenJsonSchema:
         schema = flatten_json_schema(Img23dRequest)
         assert schema["additionalProperties"] is False
         stylize_prop = schema["properties"]["stylize_input"]
-        assert stylize_prop["enum"] == ["none", "clean_studio"]
+        assert stylize_prop["enum"] == ["none", "clean_studio", "pixar"]
         assert stylize_prop["default"] == "none"
 
         req = Img23dRequest(image_path=Path("in.png"), out_dir=Path("out"))
         assert req.schema_version == SCHEMA_VERSION
         assert req.stylize_input == "none"
+
+        s_req = StylizerRequest(image_path="in.png", out_dir="out", mode="pixar")
+        assert s_req.schema_version == SCHEMA_VERSION
+        assert s_req.bg_hex == "#E5E7EB"
+        s_res = StylizerResult(output_image_path="out.png", mode="pixar", backend="external_cmd")
+        assert s_res.schema_version == SCHEMA_VERSION
 
     def test_strict_additional_properties_and_open_dict_preserved(self) -> None:
         action_schema = flatten_json_schema(AgentAction)
@@ -208,6 +218,34 @@ class TestHarnessConfig:
 
         with pytest.raises(KeyError):
             cfg.resolve_model_profile("ultra")
+
+    def test_stylizer_config_toml_loading(self, tmp_path: Path) -> None:
+        default_cfg = HarnessConfig()
+        assert isinstance(default_cfg.stylizer, StylizerConfig)
+        assert default_cfg.stylizer.pixar_backend == "external_cmd"
+        assert default_cfg.stylizer.fallback_to_clean_studio is True
+        assert default_cfg.stylizer.min_free_vram_mb == 3800
+
+        toml_path = tmp_path / "harness_stylizer.toml"
+        toml_path.write_text(
+            "\n".join(
+                [
+                    "[stylizer]",
+                    'pixar_backend = "local_diffusers"',
+                    'external_cmd = "python stylize.py --in {input} --out {output}"',
+                    'local_model_dir = "F:/models/stylizer/pixar"',
+                    "fallback_to_clean_studio = false",
+                    "min_free_vram_mb = 4100",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        cfg = load_config(toml_path)
+        assert cfg.stylizer.pixar_backend == "local_diffusers"
+        assert cfg.stylizer.external_cmd == "python stylize.py --in {input} --out {output}"
+        assert cfg.stylizer.local_model_dir == Path("F:/models/stylizer/pixar")
+        assert cfg.stylizer.fallback_to_clean_studio is False
+        assert cfg.stylizer.min_free_vram_mb == 4100
 
 
 class TestRunStore:

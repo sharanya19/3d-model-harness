@@ -245,6 +245,28 @@ def doctor(
     _add_dir_row(table, "Scratch Dir", cfg.scratch_dir)
     _add_dir_row(table, "Benchmarks Dir", cfg.benchmarks_dir)
 
+    stylizer_cfg = cfg.stylizer
+    has_external = bool(stylizer_cfg.external_cmd and stylizer_cfg.external_cmd.strip())
+    has_local = bool(stylizer_cfg.local_model_dir and Path(stylizer_cfg.local_model_dir).exists())
+    if stylizer_cfg.pixar_backend == "external_cmd" and has_external:
+        stylizer_status = "[green]OK[/green]"
+        stylizer_loc = str(stylizer_cfg.external_cmd)
+    elif stylizer_cfg.pixar_backend == "local_diffusers" and has_local:
+        stylizer_status = "[green]OK[/green]"
+        stylizer_loc = str(stylizer_cfg.local_model_dir)
+    elif stylizer_cfg.fallback_to_clean_studio:
+        stylizer_status = "[yellow]FALLBACK[/yellow]"
+        stylizer_loc = f"pixar_backend={stylizer_cfg.pixar_backend} (unconfigured -> clean_studio)"
+    else:
+        stylizer_status = "[red]UNCONFIGURED[/red]"
+        stylizer_loc = f"pixar_backend={stylizer_cfg.pixar_backend}"
+    table.add_row(
+        "Stylizer",
+        stylizer_status,
+        stylizer_loc,
+        f"fallback_to_clean_studio={stylizer_cfg.fallback_to_clean_studio}, min_vram={stylizer_cfg.min_free_vram_mb} MB",
+    )
+
     try:
         total_vram, used_vram, free_vram = query_vram_mb()
         vram_ok = total_vram > 0
@@ -362,7 +384,7 @@ def img23d(
     stylize_input: str = typer.Option(
         "none",
         "--stylize-input",
-        help="CPU input pre-leveling mode: none | clean_studio",
+        help="Input stylization mode: none | clean_studio | pixar",
     ),
     engine: str | None = typer.Option(
         None,
@@ -391,8 +413,11 @@ def img23d(
         raise typer.Exit(code=2)
     if octree_res.strip().lower() not in {"auto", "256", "384"}:
         raise typer.BadParameter("Expected one of: auto, 256, 384", param_hint="--octree-res")
-    if stylize_input not in {"none", "clean_studio"}:
-        raise typer.BadParameter("Expected one of: none, clean_studio", param_hint="--stylize-input")
+    if stylize_input not in {"none", "clean_studio", "pixar"}:
+        raise typer.BadParameter(
+            "Expected one of: none, clean_studio, pixar",
+            param_hint="--stylize-input",
+        )
     cfg = load_config(config_path)
     pipeline = ProductionPipeline(cfg)
     formats = _parse_formats(export_format)

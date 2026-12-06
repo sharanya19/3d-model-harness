@@ -47,3 +47,10 @@ ctx_size = 8192
 ngl = 26
 min_free_vram_mb = 4400
 allow_exec_bpy = true
+
+[stylizer]
+pixar_backend = "external_cmd"
+fallback_to_clean_studio = true
+min_free_vram_mb = 3800
+# external_cmd = 'F:\tools\stylizer.exe --in {input} --out {output} --prompt-file {prompt_file}'
+# local_model_dir = 'F:\models\pixar_stylizer'

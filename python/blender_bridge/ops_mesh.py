@@ -1708,25 +1708,510 @@ def _compute_uv_stats(obj: bpy.types.Object) -> dict[str, Any]:
     }
 
 
+def _uv_edit_context_setup(obj: bpy.types.Object) -> tuple[dict[str, Any], Any, str | None, bool]:
+    """Prepare a UV-editor temp_override context safe for headless Blender -b mode."""
+    scene = bpy.context.scene
+    orig_uv_sync = getattr(scene.tool_settings, "use_uv_select_sync", False)
+    try:
+        scene.tool_settings.use_uv_select_sync = False
+    except Exception:
+        pass
+
+    wm = bpy.context.window_manager
+    window = getattr(bpy.context, "window", None)
+    if window is None and wm is not None and len(wm.windows) > 0:
+        window = wm.windows[0]
+    screen = getattr(window, "screen", None) if window is not None else getattr(bpy.context, "screen", None)
+
+    uv_area = None
+    orig_ui_type: str | None = None
+    region = None
+    if screen is not None:
+        for area in screen.areas:
+            if area.type == "IMAGE_EDITOR":
+                uv_area = area
+                break
+        if uv_area is None and len(screen.areas) > 0:
+            uv_area = screen.areas[0]
+            orig_ui_type = uv_area.ui_type
+            try:
+                uv_area.ui_type = "UV"
+            except (TypeError, AttributeError):
+                orig_ui_type = None
+        if uv_area is not None:
+            for r in uv_area.regions:
+                if r.type == "WINDOW":
+                    region = r
+                    break
+
+    kwargs: dict[str, Any] = {
+        "scene": scene,
+        "view_layer": bpy.context.view_layer,
+        "active_object": obj,
+        "object": obj,
+        "selected_objects": [obj],
+        "selected_editable_objects": [obj],
+    }
+    if window is not None:
+        kwargs["window"] = window
+    if screen is not None:
+        kwargs["screen"] = screen
+    if uv_area is not None:
+        kwargs["area"] = uv_area
+    if region is not None:
+        kwargs["region"] = region
+    return kwargs, uv_area, orig_ui_type, orig_uv_sync
+
+
+def _uv_edit_context_teardown(
+    obj: bpy.types.Object,
+    uv_area: Any,
+    orig_ui_type: str | None,
+    orig_uv_sync: bool,
+) -> None:
+    """Restore mode, UV sync, and area UI type after UV operator execution."""
+    try:
+        if obj.mode != "OBJECT":
+            with _temp_override(active_obj=obj, selected_objs=[obj]):
+                bpy.ops.object.mode_set(mode="OBJECT")
+    except Exception:
+        pass
+    try:
+        bpy.context.scene.tool_settings.use_uv_select_sync = orig_uv_sync
+    except Exception:
+        pass
+    if uv_area is not None and orig_ui_type is not None:
+        try:
+            uv_area.ui_type = orig_ui_type
+        except (TypeError, AttributeError):
+            pass
+
+
+def _tris_overlap_2d_fallback(
+    tri_a: tuple[tuple[float, float], tuple[float, float], tuple[float, float]],
+    tri_b: tuple[tuple[float, float], tuple[float, float], tuple[float, float]],
+    eps: float = 1e-6,
+) -> bool:
+    """Separating-axis 2D triangle overlap check used only if uv.select_overlap is unavailable."""
+    for poly in (tri_a, tri_b):
+        for i in range(3):
+            p1 = poly[i]
+            p2 = poly[(i + 1) % 3]
+            nx = -(p2[1] - p1[1])
+            ny = p2[0] - p1[0]
+            if nx == 0.0 and ny == 0.0:
+                continue
+            projs_a = [p[0] * nx + p[1] * ny for p in tri_a]
+            projs_b = [p[0] * nx + p[1] * ny for p in tri_b]
+            if max(projs_a) <= min(projs_b) + eps or max(projs_b) <= min(projs_a) + eps:
+                return False
+    return True
+
+
+def _count_overlapping_uv_faces_fallback(obj: bpy.types.Object) -> set[int]:
+    """Pure-Python spatial-grid UV overlap face index set fallback."""
+    mesh = obj.data
+    if len(mesh.uv_layers) == 0 or len(mesh.polygons) == 0:
+        return set()
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    overlapping_fids: set[int] = set()
+    try:
+        uv_lay = bm.loops.layers.uv.active
+        if uv_lay is None:
+            return set()
+        grid = 32
+        cells: dict[tuple[int, int], list[int]] = {}
+        tris: list[tuple[int, tuple[tuple[float, float], tuple[float, float], tuple[float, float]], tuple[float, float, float, float]]] = []
+        for f in bm.faces:
+            uvs = [(float(l[uv_lay].uv.x), float(l[uv_lay].uv.y)) for l in f.loops]
+            if len(uvs) < 3:
+                continue
+            for i in range(1, len(uvs) - 1):
+                t = (uvs[0], uvs[i], uvs[i + 1])
+                area2 = abs((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]))
+                if area2 < 1e-10:
+                    continue
+                min_u = min(t[0][0], t[1][0], t[2][0])
+                max_u = max(t[0][0], t[1][0], t[2][0])
+                min_v = min(t[0][1], t[1][1], t[2][1])
+                max_v = max(t[0][1], t[1][1], t[2][1])
+                idx = len(tris)
+                tris.append((f.index, t, (min_u, max_u, min_v, max_v)))
+                for gx in range(max(-32, min(48, int(math.floor(min_u * grid)))), max(-32, min(48, int(math.floor(max_u * grid)))) + 1):
+                    for gy in range(max(-32, min(48, int(math.floor(min_v * grid)))), max(-32, min(48, int(math.floor(max_v * grid)))) + 1):
+                        cells.setdefault((gx, gy), []).append(idx)
+        checked: set[tuple[int, int]] = set()
+        for bucket in cells.values():
+            if len(bucket) < 2:
+                continue
+            for i in range(len(bucket)):
+                ia = bucket[i]
+                fa, ta, ba = tris[ia]
+                for j in range(i + 1, len(bucket)):
+                    ib = bucket[j]
+                    pair = (ia, ib) if ia < ib else (ib, ia)
+                    if pair in checked:
+                        continue
+                    checked.add(pair)
+                    fb, tb, bb = tris[ib]
+                    if fa == fb:
+                        continue
+                    if ba[1] <= bb[0] + 1e-6 or bb[1] <= ba[0] + 1e-6 or ba[3] <= bb[2] + 1e-6 or bb[3] <= ba[2] + 1e-6:
+                        continue
+                    if _tris_overlap_2d_fallback(ta, tb):
+                        overlapping_fids.add(fa)
+                        overlapping_fids.add(fb)
+    finally:
+        bm.free()
+    return overlapping_fids
+
+
+def _get_overlapping_uv_face_indices(obj: bpy.types.Object) -> set[int]:
+    """Return indices of faces with overlapping UV loops via Edit Mode ``uv.select_overlap``."""
+    if len(obj.data.uv_layers) == 0 or len(obj.data.polygons) == 0:
+        return set()
+
+    _ensure_object_mode()
+    _select_only([obj], active=obj)
+    override_kwargs, uv_area, orig_ui_type, orig_uv_sync = _uv_edit_context_setup(obj)
+    try:
+        with bpy.context.temp_override(**override_kwargs):
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_mode(type="FACE")
+            bpy.ops.mesh.select_all(action="SELECT")
+            bpy.ops.uv.select_all(action="DESELECT")
+            bpy.ops.uv.select_overlap()
+
+            bm_edit = bmesh.from_edit_mesh(obj.data)
+            bm_edit.faces.ensure_lookup_table()
+            uv_lay = bm_edit.loops.layers.uv.active
+            if uv_lay is None:
+                return set()
+            sel_attr = bm_edit.loops.layers.bool.get(".uv_select_vert") or bm_edit.loops.layers.bool.get(
+                "uv_select_vert"
+            )
+            overlap_fids: set[int] = set()
+            for face in bm_edit.faces:
+                for loop in face.loops:
+                    if getattr(loop[uv_lay], "select", False) or (
+                        sel_attr is not None and bool(loop[sel_attr])
+                    ):
+                        overlap_fids.add(face.index)
+                        break
+            return overlap_fids
+    except Exception:
+        return _count_overlapping_uv_faces_fallback(obj)
+    finally:
+        _uv_edit_context_teardown(obj, uv_area, orig_ui_type, orig_uv_sync)
+
+
+def _count_overlapping_uv_faces(obj: bpy.types.Object) -> int:
+    """Count faces with overlapping UV loops using Edit Mode ``uv.select_overlap``."""
+    return len(_get_overlapping_uv_face_indices(obj))
+
+
+def _pack_islands_safe(
+    pack_margin: float,
+    margin_method: str,
+    shape_method: str,
+    rotate: bool,
+    scale: bool,
+) -> None:
+    try:
+        bpy.ops.uv.select_all(action="SELECT")
+    except Exception:
+        pass
+    pack_kwargs = _filter_op_kwargs(
+        bpy.ops.uv.pack_islands,
+        {
+            "margin": pack_margin,
+            "margin_method": margin_method,
+            "shape_method": shape_method,
+            "rotate": rotate,
+            "scale": scale,
+        },
+    )
+    try:
+        bpy.ops.uv.pack_islands(**pack_kwargs)
+    except Exception:
+        fallback_kwargs = _filter_op_kwargs(
+            bpy.ops.uv.pack_islands,
+            {"margin": pack_margin, "rotate": rotate, "scale": scale},
+        )
+        bpy.ops.uv.pack_islands(**fallback_kwargs)
+
+
+def _build_normal_charts_and_seams(obj: bpy.types.Object, max_angle_deg: float = 60.0) -> int:
+    """Segment mesh into contiguous normal-bounded charts and mark UV seams between them."""
+    from collections import deque
+
+    _ensure_object_mode()
+    mesh = obj.data
+    if len(mesh.polygons) == 0:
+        return 0
+
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    try:
+        bm.normal_update()
+        bm.faces.ensure_lookup_table()
+        bm.edges.ensure_lookup_table()
+        for e in bm.edges:
+            e.seam = False
+
+        n_faces = len(bm.faces)
+        cos_limit = math.cos(math.radians(max_angle_deg))
+        max_chart_faces = max(250, n_faces // 16)
+        min_chart_faces = max(8, n_faces // 300)
+
+        face_chart = [-1] * n_faces
+        chart_faces: list[list[int]] = []
+        chart_normals: list[Vector] = []
+
+        for seed in bm.faces:
+            if face_chart[seed.index] != -1:
+                continue
+            cid = len(chart_faces)
+            seed_n = seed.normal.copy()
+            if seed_n.length_squared < 1e-12:
+                seed_n = Vector((0.0, 0.0, 1.0))
+            face_chart[seed.index] = cid
+            members = [seed.index]
+            q: deque[bmesh.types.BMFace] = deque([seed])
+
+            while q and len(members) < max_chart_faces:
+                cur = q.popleft()
+                for edge in cur.edges:
+                    if len(edge.link_faces) != 2:
+                        continue
+                    nf = edge.link_faces[0] if edge.link_faces[1] == cur else edge.link_faces[1]
+                    if face_chart[nf.index] != -1:
+                        continue
+                    nn = nf.normal
+                    if nn.length_squared < 1e-12 or nn.dot(seed_n) >= cos_limit:
+                        face_chart[nf.index] = cid
+                        members.append(nf.index)
+                        q.append(nf)
+                        if len(members) >= max_chart_faces:
+                            break
+
+            chart_faces.append(members)
+            avg_n = sum((bm.faces[fi].normal for fi in members), Vector((0.0, 0.0, 0.0)))
+            chart_normals.append(avg_n.normalized() if avg_n.length_squared > 1e-12 else seed_n)
+
+        # Merge tiny islands into the best adjacent chart so pack_islands maintains high coverage
+        for cid, members in enumerate(chart_faces):
+            if not members or len(members) >= min_chart_faces:
+                continue
+            adj_counts: dict[int, int] = {}
+            for fi in members:
+                f = bm.faces[fi]
+                for edge in f.edges:
+                    for nf in edge.link_faces:
+                        ncid = face_chart[nf.index]
+                        if ncid != cid:
+                            adj_counts[ncid] = adj_counts.get(ncid, 0) + 1
+            if not adj_counts:
+                continue
+            src_n = chart_normals[cid]
+            target_cid = max(
+                adj_counts.keys(),
+                key=lambda oc: (chart_normals[oc].dot(src_n), adj_counts[oc]),
+            )
+            for fi in members:
+                face_chart[fi] = target_cid
+                chart_faces[target_cid].append(fi)
+            members.clear()
+
+        for edge in bm.edges:
+            if len(edge.link_faces) == 1:
+                edge.seam = True
+            elif len(edge.link_faces) == 2:
+                if face_chart[edge.link_faces[0].index] != face_chart[edge.link_faces[1].index]:
+                    edge.seam = True
+
+        bm.to_mesh(mesh)
+        active_charts = sum(1 for m in chart_faces if m)
+    finally:
+        bm.free()
+    mesh.update()
+    return active_charts
+
+
+def _isolate_overlapping_face_seams(obj: bpy.types.Object, overlap_fids: set[int]) -> None:
+    """Mark seam boundaries around overlapping faces so unwrap unfolds folded pockets."""
+    if not overlap_fids:
+        return
+    _ensure_object_mode()
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    try:
+        bm.faces.ensure_lookup_table()
+        for fid in overlap_fids:
+            if 0 <= fid < len(bm.faces):
+                for edge in bm.faces[fid].edges:
+                    edge.seam = True
+        bm.to_mesh(obj.data)
+    finally:
+        bm.free()
+    obj.data.update()
+
+
+def _assign_disjoint_face_grid_uvs(obj: bpy.types.Object) -> None:
+    """Deterministic non-overlapping face-grid fallback strictly inside [0, 1] (~0.74 coverage)."""
+    _ensure_object_mode()
+    mesh = obj.data
+    if len(mesh.polygons) == 0:
+        return
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    try:
+        uv_lay = bm.loops.layers.uv.active or bm.loops.layers.uv.new("UVMap")
+        tri_faces = [f for f in bm.faces if len(f.loops) == 3]
+        other_faces = [f for f in bm.faces if len(f.loops) != 3]
+
+        # Pair triangles (2 per square cell) so fallback coverage stays >= 0.65 with zero overlap
+        total_cells = max(1, math.ceil(len(tri_faces) / 2) + len(other_faces))
+        grid = max(1, math.ceil(math.sqrt(total_cells)))
+        cell = 1.0 / float(grid)
+        pad = cell * 0.04
+        inner = cell - 2.0 * pad
+        diag_gap = inner * 0.06
+
+        cell_idx = 0
+        for i in range(0, len(tri_faces), 2):
+            col = cell_idx % grid
+            row = cell_idx // grid
+            u0 = col * cell + pad
+            v0 = row * cell + pad
+            f_a = tri_faces[i]
+            coords_a = [(u0, v0), (u0 + inner - diag_gap, v0), (u0, v0 + inner - diag_gap)]
+            for loop, uv in zip(f_a.loops, coords_a):
+                loop[uv_lay].uv = uv
+            if i + 1 < len(tri_faces):
+                f_b = tri_faces[i + 1]
+                coords_b = [
+                    (u0 + inner, v0 + inner),
+                    (u0 + diag_gap, v0 + inner),
+                    (u0 + inner, v0 + diag_gap),
+                ]
+                for loop, uv in zip(f_b.loops, coords_b):
+                    loop[uv_lay].uv = uv
+            cell_idx += 1
+
+        for face in other_faces:
+            col = cell_idx % grid
+            row = cell_idx // grid
+            u0 = col * cell + pad
+            v0 = row * cell + pad
+            m = len(face.loops)
+            if m == 4:
+                coords = [(u0, v0), (u0 + inner, v0), (u0 + inner, v0 + inner), (u0, v0 + inner)]
+            else:
+                cu = u0 + inner * 0.5
+                cv = v0 + inner * 0.5
+                rad = inner * 0.45
+                coords = [
+                    (
+                        cu + rad * math.cos(2.0 * math.pi * k / max(m, 1)),
+                        cv + rad * math.sin(2.0 * math.pi * k / max(m, 1)),
+                    )
+                    for k in range(m)
+                ]
+            for loop, uv in zip(face.loops, coords):
+                loop[uv_lay].uv = uv
+            cell_idx += 1
+
+        bm.to_mesh(mesh)
+    finally:
+        bm.free()
+    mesh.update()
+
+
+def _run_lightmap_pack(box_div: int, margin_div: float) -> None:
+    lm_kwargs = _filter_op_kwargs(
+        bpy.ops.uv.lightmap_pack,
+        {
+            "PREF_CONTEXT": "ALL_FACES",
+            "PREF_PACK_IN_ONE": True,
+            "PREF_NEW_UVLAYER": False,
+            "PREF_BOX_DIV": box_div,
+            "PREF_MARGIN_DIV": margin_div,
+        },
+    )
+    bpy.ops.uv.lightmap_pack(**lm_kwargs)
+
+
+def _run_edit_uv_step(obj: bpy.types.Object, step_fn: Callable[[], None]) -> None:
+    """Enter Edit Mode with all faces selected in a UV-capable context, run ``step_fn``, and exit."""
+    _select_only([obj], active=obj)
+    override_kwargs, uv_area, orig_ui_type, orig_uv_sync = _uv_edit_context_setup(obj)
+    try:
+        with bpy.context.temp_override(**override_kwargs):
+            bpy.ops.object.mode_set(mode="EDIT")
+            bpy.ops.mesh.select_mode(type="FACE")
+            bpy.ops.mesh.select_all(action="SELECT")
+            step_fn()
+    finally:
+        _uv_edit_context_teardown(obj, uv_area, orig_ui_type, orig_uv_sync)
+
+
+def _unwrap_chart_seams(
+    pack_margin: float,
+    margin_method: str,
+    shape_method: str,
+    rotate: bool,
+    scale: bool,
+    prefer_angle_based: bool = True,
+) -> None:
+    try:
+        bpy.ops.uv.select_all(action="SELECT")
+    except Exception:
+        pass
+    methods = ("ANGLE_BASED", "CONFORMAL") if prefer_angle_based else ("CONFORMAL", "ANGLE_BASED")
+    unwrapped = False
+    for unwrap_method in methods:
+        try:
+            unwrap_kwargs = _filter_op_kwargs(
+                bpy.ops.uv.unwrap,
+                {"method": unwrap_method, "margin": pack_margin},
+            )
+            bpy.ops.uv.unwrap(**unwrap_kwargs)
+            unwrapped = True
+            break
+        except Exception:
+            continue
+    if not unwrapped:
+        bpy.ops.uv.unwrap()
+    _pack_islands_safe(pack_margin, margin_method, shape_method, rotate, scale)
+
+
 def handle_unwrap_pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
-    """Create clean primary UVMap, unwrap (smart_project or lightmap_pack), and pack islands."""
+    """Create clean primary UVMap, unwrap, pack islands, and eliminate UV overlaps."""
     _ensure_object_mode()
     objs = _resolve_mesh_objects(params)
 
-    method = str(params.get("method", "smart_project")).lower()
-    if method not in {"smart_project", "lightmap_pack"}:
-        raise ValueError(f"Unsupported UV method {method!r}. Expected 'smart_project' or 'lightmap_pack'.")
+    method = str(params.get("method", "auto")).lower()
+    if method not in {"auto", "smart_project", "lightmap", "lightmap_pack"}:
+        raise ValueError(
+            f"Unsupported UV method {method!r}. Expected 'auto', 'smart_project', or 'lightmap'."
+        )
 
     uv_layer_name = str(params.get("uv_layer_name", "UVMap"))
     clear_existing = bool(params.get("clear_existing", True))
     angle_deg = float(params.get("angle_deg", 66.0))
-    island_margin = float(params.get("island_margin", 0.02))
-    pack_margin = float(params.get("pack_margin", 0.01))
-    margin_method = str(params.get("margin_method", "SCALED"))
+    island_margin = float(params.get("island_margin", 0.003))
+    pack_margin = float(params.get("pack_margin", 0.002))
+    margin_method = str(params.get("margin_method", "FRACTION"))
     shape_method = str(params.get("shape_method", "CONCAVE"))
     correct_aspect = bool(params.get("correct_aspect", True))
     rotate = bool(params.get("rotate", True))
     scale = bool(params.get("scale", True))
+    eliminate_overlap = bool(params.get("eliminate_overlap", True))
+    min_uv_coverage = float(params.get("min_uv_coverage", 0.35))
+    box_div = int(params.get("box_div", 12))
+    lightmap_margin_div = float(params.get("lightmap_margin_div", 0.02))
 
     results: list[dict[str, Any]] = []
     for obj in objs:
@@ -1751,72 +2236,83 @@ def handle_unwrap_pack_uvs(params: dict[str, Any]) -> dict[str, Any]:
         mesh.uv_layers.active = uv_layer
         uv_layer.active_render = True
 
-        _select_only([obj], active=obj)
-        with _temp_override(active_obj=obj, selected_objs=[obj]):
-            bpy.ops.object.mode_set(mode="EDIT")
-            try:
-                bpy.ops.mesh.select_mode(type="FACE")
-                bpy.ops.mesh.select_all(action="SELECT")
+        method_used = "lightmap_fallback" if method in {"lightmap", "lightmap_pack"} else "smart_project"
 
-                if method == "lightmap_pack":
-                    lm_kwargs = _filter_op_kwargs(
-                        bpy.ops.uv.lightmap_pack,
-                        {
-                            "PREF_CONTEXT": "ALL_FACES",
-                            "PREF_PACK_IN_ONE": True,
-                            "PREF_NEW_UVLAYER": False,
-                            "PREF_BOX_DIV": int(params.get("box_div", 12)),
-                            "PREF_MARGIN_DIV": island_margin,
-                        },
-                    )
-                    bpy.ops.uv.lightmap_pack(**lm_kwargs)
-                else:
-                    angle_rad = min(max(math.radians(angle_deg), 0.01), math.radians(89.0))
-                    sp_kwargs = _filter_op_kwargs(
-                        bpy.ops.uv.smart_project,
-                        {
-                            "angle_limit": angle_rad,
-                            "island_margin": island_margin,
-                            "margin_method": margin_method,
-                            "correct_aspect": correct_aspect,
-                            "scale_to_bounds": True,
-                        },
-                    )
-                    bpy.ops.uv.smart_project(**sp_kwargs)
+        # Step 1: Primary unwrap + pack
+        def _step1() -> None:
+            if method in {"lightmap", "lightmap_pack"}:
+                _run_lightmap_pack(box_div, lightmap_margin_div)
+                return
+            angle_rad = min(max(math.radians(angle_deg), 0.01), math.radians(89.0))
+            sp_kwargs = _filter_op_kwargs(
+                bpy.ops.uv.smart_project,
+                {
+                    "angle_limit": angle_rad,
+                    "island_margin": island_margin,
+                    "margin_method": margin_method,
+                    "correct_aspect": correct_aspect,
+                    "scale_to_bounds": True,
+                },
+            )
+            bpy.ops.uv.smart_project(**sp_kwargs)
+            _pack_islands_safe(pack_margin, margin_method, shape_method, rotate, scale)
 
-                # Ensure all UVs selected before packing
-                try:
-                    bpy.ops.uv.select_all(action="SELECT")
-                except Exception:
-                    pass
+        _run_edit_uv_step(obj, _step1)
+        overlap_fids = _get_overlapping_uv_face_indices(obj)
+        uv_stats = _compute_uv_stats(obj)
 
-                pack_kwargs = _filter_op_kwargs(
-                    bpy.ops.uv.pack_islands,
-                    {
-                        "margin": pack_margin,
-                        "margin_method": margin_method,
-                        "shape_method": shape_method,
-                        "rotate": rotate,
-                        "scale": scale,
-                    },
+        # Step 2: If fragmented (< min_uv_coverage) or overlapping, segment into normal charts + unwrap
+        if method not in {"lightmap", "lightmap_pack"} and (
+            uv_stats["uv_coverage_ratio"] < min_uv_coverage
+            or (eliminate_overlap and len(overlap_fids) > 0)
+        ):
+            _build_normal_charts_and_seams(obj, max_angle_deg=60.0)
+            _run_edit_uv_step(
+                obj,
+                lambda: _unwrap_chart_seams(
+                    pack_margin, margin_method, shape_method, rotate, scale, prefer_angle_based=True
+                ),
+            )
+            method_used = "conformal_fallback"
+            overlap_fids = _get_overlapping_uv_face_indices(obj)
+
+            # Isolate only folded overlapping faces along seams and re-unwrap conformally
+            if eliminate_overlap and len(overlap_fids) > 0:
+                _isolate_overlapping_face_seams(obj, overlap_fids)
+                _run_edit_uv_step(
+                    obj,
+                    lambda: _unwrap_chart_seams(
+                        pack_margin, margin_method, shape_method, rotate, scale, prefer_angle_based=False
+                    ),
                 )
-                try:
-                    bpy.ops.uv.pack_islands(**pack_kwargs)
-                except Exception:
-                    # Safe fallback if shape_method/margin_method is rejected in older/newer builds
-                    fallback_kwargs = _filter_op_kwargs(
-                        bpy.ops.uv.pack_islands,
-                        {"margin": pack_margin, "rotate": rotate, "scale": scale},
-                    )
-                    bpy.ops.uv.pack_islands(**fallback_kwargs)
-            finally:
-                bpy.ops.object.mode_set(mode="OBJECT")
+                overlap_fids = _get_overlapping_uv_face_indices(obj)
+
+            uv_stats = _compute_uv_stats(obj)
+
+        # Step 3: Guaranteed zero-overlap + >= min_uv_coverage fallback
+        if (eliminate_overlap and len(overlap_fids) > 0) or uv_stats["uv_coverage_ratio"] < min_uv_coverage:
+            if method not in {"lightmap", "lightmap_pack"}:
+                _run_edit_uv_step(
+                    obj,
+                    lambda: _run_lightmap_pack(box_div, lightmap_margin_div),
+                )
+                method_used = "lightmap_fallback"
+                overlap_fids = _get_overlapping_uv_face_indices(obj)
+                uv_stats = _compute_uv_stats(obj)
+
+            if len(overlap_fids) > 0 or uv_stats["uv_coverage_ratio"] < min_uv_coverage:
+                _assign_disjoint_face_grid_uvs(obj)
+                method_used = "lightmap_fallback"
+                overlap_fids = _get_overlapping_uv_face_indices(obj)
+                uv_stats = _compute_uv_stats(obj)
 
         results.append(
             {
                 "object_name": obj.name,
                 "method": method,
-                **_compute_uv_stats(obj),
+                "method_used": method_used,
+                "uv_overlap_faces_after": len(overlap_fids),
+                **uv_stats,
             }
         )
 

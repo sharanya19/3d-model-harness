@@ -22,7 +22,7 @@ Img23dBackend = Literal["triposr", "hunyuan2mini", "hunyuan2mini_paint"]
 _RESULT_PREFIX = "IMG23D_RESULT "
 _VALID_BACKENDS = ("triposr", "hunyuan2mini", "hunyuan2mini_paint")
 _VALID_OCTREE_RES = (256, 384)
-_VALID_STYLIZE_MODES = ("none", "clean_studio")
+_VALID_STYLIZE_MODES = ("none", "clean_studio", "pixar")
 
 
 class Img23dError(RuntimeError):

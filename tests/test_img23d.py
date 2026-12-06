@@ -13,14 +13,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from harness.config import HarnessConfig
-from harness.img23d.runner import (
+from harness.config import HarnessConfig, StylizerConfig
+from harness.img23d import (
+    ImageStylizer,
     Img23dError,
     Img23dResult,
     Img23dRunner,
+    PIXAR_APOSE_PROMPT_TEMPLATE,
+    StylizerError,
     parse_img23d_result,
 )
-from harness.schemas import Img23dRequest
+from harness.schemas import Img23dRequest, StylizerRequest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKER_PATH = REPO_ROOT / "python" / "img23d_worker" / "worker.py"
@@ -514,3 +517,166 @@ async def test_runner_mocked_subprocess_failure_closes_job(
         await runner.generate(tmp_path / "hero.png", tmp_path / "out")
 
     assert closed["count"] == 1
+
+
+def test_runner_and_worker_accept_pixar_stylize_input(tmp_path: Path) -> None:
+    cfg = HarnessConfig(img23d_python=Path(sys.executable), img23d_repo_root=tmp_path)
+    runner = Img23dRunner(cfg, worker_script=WORKER_PATH)
+    cmd = runner.build_command(
+        tmp_path / "portrait.png",
+        tmp_path / "out",
+        stylize_input="pixar",
+    )
+    assert cmd[cmd.index("--stylize-input") + 1] == "pixar"
+
+    worker = _load_worker_module()
+    args = worker.parse_args(
+        [
+            "--image",
+            str(tmp_path / "portrait.png"),
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--stylize-input",
+            "pixar",
+            "--stylize-only",
+            "--stylize-model-dir",
+            str(tmp_path / "ckpt"),
+        ]
+    )
+    assert args.stylize_input == "pixar"
+    assert args.stylize_only is True
+    assert args.stylize_model_dir == tmp_path / "ckpt"
+
+
+@pytest.mark.asyncio
+async def test_image_stylizer_none_clean_studio_and_pixar_fallback(tmp_path: Path) -> None:
+    src_img = tmp_path / "portrait.png"
+    src_img.write_bytes(b"png")
+    out_dir = tmp_path / "stylizer_out"
+
+    cfg = HarnessConfig(img23d_repo_root=tmp_path / "repo")
+    stylizer = ImageStylizer(cfg)
+
+    assert stylizer.requires_gpu("none") is False
+    assert stylizer.requires_gpu("clean_studio") is False
+    assert stylizer.requires_gpu("pixar") is False
+
+    res_none = await stylizer.stylize(
+        StylizerRequest(image_path=str(src_img), out_dir=str(out_dir), mode="none")
+    )
+    assert res_none.mode == "none"
+    assert res_none.backend == "passthrough"
+    assert res_none.output_image_path == str(src_img)
+
+    res_clean = await stylizer.stylize(
+        StylizerRequest(image_path=str(src_img), out_dir=str(out_dir), mode="clean_studio")
+    )
+    assert res_clean.mode == "clean_studio"
+    assert res_clean.backend == "worker_clean_studio"
+    assert res_clean.output_image_path == str(src_img)
+
+    # Unconfigured pixar falls back gracefully to clean_studio with actionable warning
+    res_fallback = await stylizer.stylize(
+        StylizerRequest(
+            image_path=str(src_img),
+            out_dir=str(out_dir),
+            mode="pixar",
+            prompt="young man in cream kurta",
+        )
+    )
+    assert res_fallback.mode == "clean_studio"
+    assert res_fallback.backend == "clean_studio_fallback"
+    assert res_fallback.output_image_path == str(src_img)
+    assert len(res_fallback.warnings) == 1
+    assert "harness.toml" in res_fallback.warnings[0]
+
+    prompt_txt = (out_dir / "pixar_prompt.txt").read_text(encoding="utf-8")
+    assert "young man in cream kurta" in prompt_txt
+    assert "#E5E7EB" in prompt_txt
+    assert "A-pose" in PIXAR_APOSE_PROMPT_TEMPLATE
+
+    # When fallback_to_clean_studio=False, unconfigured pixar raises StylizerError
+    strict_cfg = HarnessConfig(
+        img23d_repo_root=tmp_path / "repo",
+        stylizer=StylizerConfig(fallback_to_clean_studio=False),
+    )
+    with pytest.raises(StylizerError, match="harness.toml"):
+        await ImageStylizer(strict_cfg).stylize(
+            StylizerRequest(image_path=str(src_img), out_dir=str(out_dir), mode="pixar")
+        )
+
+    # requires_gpu("pixar") is True only when local_diffusers + existing local_model_dir
+    ckpt_dir = tmp_path / "sdxl_ckpt"
+    ckpt_dir.mkdir()
+    gpu_cfg = HarnessConfig(
+        img23d_repo_root=tmp_path / "repo",
+        stylizer=StylizerConfig(pixar_backend="local_diffusers", local_model_dir=ckpt_dir),
+    )
+    assert ImageStylizer(gpu_cfg).requires_gpu("pixar") is True
+
+
+@pytest.mark.asyncio
+async def test_image_stylizer_pixar_external_cmd_creates_output_and_closes_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    src_img = tmp_path / "input portrait.png"
+    Image.new("RGB", (32, 32), (100, 120, 140)).save(src_img)
+    out_dir = tmp_path / "ext_out"
+
+    ext_script = tmp_path / "fake_ext_stylizer.py"
+    ext_script.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "from pathlib import Path",
+                "from PIL import Image",
+                "in_p, out_p, prompt_file = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])",
+                "assert in_p.is_file()",
+                "assert prompt_file.is_file()",
+                "assert 'A-pose' in prompt_file.read_text(encoding='utf-8')",
+                "Image.new('RGB', (48, 48), (229, 231, 235)).save(out_p)",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    events: list[str] = []
+
+    class _SpyJob:
+        def assign_pid(self, pid: int) -> None:
+            events.append(f"assign:{pid}")
+
+        def close(self) -> None:
+            events.append("close")
+
+    monkeypatch.setattr("harness.img23d.stylizer.Win32JobObject", _SpyJob)
+
+    cfg = HarnessConfig(
+        img23d_repo_root=tmp_path / "repo",
+        stylizer=StylizerConfig(
+            pixar_backend="external_cmd",
+            external_cmd=f'"{sys.executable}" "{ext_script}" "{{input}}" "{{output}}" "{{prompt_file}}"',
+        ),
+    )
+    stylizer = ImageStylizer(cfg)
+    assert stylizer.requires_gpu("pixar") is False
+
+    res = await stylizer.stylize(
+        StylizerRequest(
+            image_path=str(src_img),
+            out_dir=str(out_dir),
+            mode="pixar",
+            prompt="kurta portrait",
+        ),
+        timeout_s=15.0,
+    )
+    assert res.mode == "pixar"
+    assert res.backend == "external_cmd"
+    expected_out = out_dir / "input portrait_pixar.png"
+    assert Path(res.output_image_path) == expected_out
+    assert expected_out.is_file()
+    assert len(events) == 2
+    assert events[0].startswith("assign:")
+    assert events[1] == "close"

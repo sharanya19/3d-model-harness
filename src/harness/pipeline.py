@@ -18,6 +18,7 @@ from harness.blender.supervisor import BlenderSupervisor
 from harness.config import HarnessConfig, ModelProfile
 from harness.gpu_lease import GpuLeaseManager
 from harness.img23d.runner import Img23dRunner
+from harness.img23d.stylizer import ImageStylizer
 from harness.llm.client import LocalLlmClient
 from harness.llm.vlm import VlmReviewer, stitch_contact_sheet
 from harness.schemas import (
@@ -26,6 +27,7 @@ from harness.schemas import (
     ConversationTurn,
     Img23dRequest,
     QaReport,
+    StylizerRequest,
     VisualCritique,
 )
 
@@ -207,6 +209,7 @@ class ProductionPipeline:
         llm_client: LocalLlmClient | None = None,
         blender: BlenderSupervisor | None = None,
         img23d: Img23dRunner | None = None,
+        stylizer: ImageStylizer | None = None,
         gpu_lease: GpuLeaseManager | None = None,
         vlm_reviewer: VlmReviewer | None = None,
         max_base_gen_steps: int = 12,
@@ -215,6 +218,7 @@ class ProductionPipeline:
         self.llm_client = llm_client or LocalLlmClient(config)
         self.blender = blender or BlenderSupervisor(config, cpu_only=True)
         self.img23d = img23d or Img23dRunner(config)
+        self.stylizer = stylizer or ImageStylizer(config)
         self.gpu_lease = gpu_lease or GpuLeaseManager()
         self.vlm_reviewer = vlm_reviewer or VlmReviewer()
         self.max_base_gen_steps = max_base_gen_steps
@@ -244,9 +248,9 @@ class ProductionPipeline:
         run_id: str | None = None,
     ) -> RunManifest:
         """Execute all 6 stages for a text or image-to-3D asset request."""
-        if stylize_input not in ("none", "clean_studio"):
+        if stylize_input not in ("none", "clean_studio", "pixar"):
             raise ValueError(
-                f"Unsupported stylize_input {stylize_input!r}; expected 'none' or 'clean_studio'"
+                f"Unsupported stylize_input {stylize_input!r}; expected 'none', 'clean_studio', or 'pixar'"
             )
         resolved_octree = _resolve_octree_res(
             octree_res,
@@ -757,15 +761,60 @@ class ProductionPipeline:
         step_idx, _step_dir = store.next_step_dir("base_gen")
 
         if image_path is not None and spec.pipeline_route in ("img23d", "hybrid"):
+            effective_image_path = Path(image_path)
+            effective_stylize = stylize_input
+            artifacts_map: dict[str, str] = {}
+
+            if stylize_input == "pixar":
+                stylize_dir = store.img23d_raw_dir / "stylized"
+                stylize_req = StylizerRequest(
+                    image_path=str(effective_image_path),
+                    out_dir=str(stylize_dir),
+                    mode="pixar",
+                    prompt=spec.prompt,
+                )
+                if self.stylizer.requires_gpu("pixar"):
+                    async with self.gpu_lease.acquire(
+                        owner="stylizer",
+                        min_free_vram_mb=self.config.stylizer.min_free_vram_mb,
+                    ):
+                        stylize_res = await self.stylizer.stylize(stylize_req)
+                else:
+                    stylize_res = await self.stylizer.stylize(stylize_req)
+
+                store.append_turn(
+                    ConversationTurn(
+                        stage="base_gen",
+                        role="tool",
+                        model_tier=profile.name,
+                        model_id=stylize_res.backend,
+                        prompt_summary=(
+                            f"Stylizer ({stylize_res.mode} via {stylize_res.backend}): "
+                            f"{stylize_res.output_image_path}"
+                        ),
+                        payload=stylize_res.model_dump(mode="json"),
+                        vram_peak_mb=(
+                            int(round(stylize_res.peak_vram_mb))
+                            if stylize_res.peak_vram_mb
+                            else None
+                        ),
+                        elapsed_s=stylize_res.elapsed_s,
+                    )
+                )
+                effective_image_path = Path(stylize_res.output_image_path)
+                effective_stylize = "none" if stylize_res.mode == "pixar" else stylize_res.mode
+                if stylize_res.mode == "pixar":
+                    artifacts_map["stylized_image"] = str(effective_image_path)
+
             primary_dir = store.img23d_raw_dir / "primary"
             Img23dRequest(
-                image_path=image_path,
+                image_path=effective_image_path,
                 out_dir=primary_dir,
                 backend=backend,  # type: ignore[arg-type]
                 remove_bg=True,
                 delight=delight,
                 bare_first=bare_first,
-                stylize_input=stylize_input,  # type: ignore[arg-type]
+                stylize_input=effective_stylize,  # type: ignore[arg-type]
                 octree_res=octree_res,
             )
             async with self.gpu_lease.acquire(
@@ -773,13 +822,13 @@ class ProductionPipeline:
                 min_free_vram_mb=self.config.min_free_vram_img23d_mb,
             ):
                 img_result = await self._invoke_img23d(
-                    image_path=image_path,
+                    image_path=effective_image_path,
                     out_dir=primary_dir,
                     backend=backend,
                     delight=delight,
                     bare_first=bare_first,
                     octree_res=octree_res,
-                    stylize_input=stylize_input,
+                    stylize_input=effective_stylize,
                 )
 
             store.append_turn(
@@ -790,7 +839,7 @@ class ProductionPipeline:
                     model_id=img_result.backend,
                     prompt_summary=(
                         f"Img23D primary ({img_result.backend}, octree={octree_res}, "
-                        f"stylize={stylize_input}, bare_first={bare_first})"
+                        f"stylize={effective_stylize}, bare_first={bare_first})"
                     ),
                     payload=img_result.model_dump(mode="json"),
                     vram_peak_mb=int(round(img_result.peak_vram_mb)),
@@ -815,7 +864,7 @@ class ProductionPipeline:
                 or []
             )
 
-            artifacts_map: dict[str, str] = {"raw_mesh": str(img_result.mesh_path)}
+            artifacts_map["raw_mesh"] = str(img_result.mesh_path)
 
             if detail_backend and detail_backend != backend:
                 detail_dir = store.img23d_raw_dir / "detail"
@@ -824,13 +873,13 @@ class ProductionPipeline:
                     min_free_vram_mb=self.config.min_free_vram_img23d_mb,
                 ):
                     detail_result = await self._invoke_img23d(
-                        image_path=image_path,
+                        image_path=effective_image_path,
                         out_dir=detail_dir,
                         backend=detail_backend,
                         delight=delight,
                         bare_first=False,
                         octree_res=octree_res,
-                        stylize_input=stylize_input,
+                        stylize_input=effective_stylize,
                     )
 
                 store.append_turn(

@@ -13,7 +13,7 @@ from typer.testing import CliRunner
 
 from harness.artifacts import RunStore
 from harness.cli import app as cli_app
-from harness.config import HarnessConfig, ModelProfile
+from harness.config import HarnessConfig, ModelProfile, StylizerConfig
 from harness.gpu_lease import GpuLeaseManager
 from harness.img23d.runner import Img23dResult
 from harness.pipeline import ProductionPipeline
@@ -237,6 +237,7 @@ class FakeImg23dRunner:
         mesh_path.write_text(f"dummy glb {backend}", encoding="utf-8")
         self.calls.append(
             {
+                "image_path": image_path,
                 "backend": backend,
                 "bare_first": bare_first,
                 "octree_res": octree_res,
@@ -421,6 +422,135 @@ async def test_sequential_gpu_lease_non_overlap_img23d_and_vlm(tmp_path: Path) -
         "stop:vlm.gguf",
     ]
     assert "glb" in manifest.exports
+
+
+@pytest.mark.asyncio
+async def test_stylize_input_pixar_fallback_to_clean_studio(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    lease_mgr = TrackingGpuLeaseManager()
+
+    spec = AssetSpec(
+        name="kurta_hero",
+        prompt="young Indian man in cream kurta",
+        asset_type="prop_organic",
+        pipeline_route="img23d",
+        poly_budget_tris=15000,
+        export_formats=["glb"],
+    )
+    llm = FakeLlmClient(lease_mgr, responses=[spec])
+    blender = FakeBlenderSupervisor(
+        lease_mgr,
+        llm,
+        qa_sequence=[_make_qa_report(score=95.0, passed=True)],
+    )
+    img23d = FakeImg23dRunner(lease_mgr, llm, tmp_path / "img_out")
+
+    pipeline = ProductionPipeline(
+        cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        blender=blender,  # type: ignore[arg-type]
+        img23d=img23d,  # type: ignore[arg-type]
+        gpu_lease=lease_mgr,
+    )
+
+    raw_img = _write_dummy_png(tmp_path / "kurta.jpg")
+    manifest = await pipeline.run_img23d(
+        image_path=raw_img,
+        prompt="young Indian man in cream kurta",
+        stylize_input="pixar",
+        skip_vlm=True,
+        run_id="run_pixar_fallback_01",
+    )
+
+    assert manifest.status == "completed"
+    # Fallback does not acquire a stylizer GPU lease and forwards clean_studio to Img23D.
+    assert [owner for owner, action in lease_mgr.history if action == "enter"] == [
+        "plan_llm",
+        "img23d",
+        "cycles_bake",
+    ]
+    assert img23d.calls[0]["image_path"] == raw_img
+    assert img23d.calls[0]["stylize_input"] == "clean_studio"
+    turns = RunStore.resume(cfg.artifacts_dir, "run_pixar_fallback_01").load_turns()
+    assert any(
+        t.role == "tool" and "clean_studio_fallback" in t.prompt_summary
+        for t in turns
+    )
+
+
+@pytest.mark.asyncio
+async def test_stylize_input_pixar_external_cmd_routes_stylized_image(tmp_path: Path) -> None:
+    import sys
+
+    ext_script = tmp_path / "ext_stylizer.py"
+    ext_script.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "from pathlib import Path",
+                "from PIL import Image",
+                "in_p, out_p, prompt_p = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])",
+                "assert in_p.is_file() and prompt_p.is_file()",
+                "out_p.parent.mkdir(parents=True, exist_ok=True)",
+                "Image.new('RGB', (32, 32), (229, 231, 235)).save(out_p, format='PNG')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = _make_config(tmp_path).model_copy(
+        update={
+            "stylizer": StylizerConfig(
+                pixar_backend="external_cmd",
+                external_cmd=f'"{sys.executable}" "{ext_script}" {{input}} {{output}} {{prompt_file}}',
+                fallback_to_clean_studio=False,
+            )
+        }
+    )
+    lease_mgr = TrackingGpuLeaseManager()
+
+    spec = AssetSpec(
+        name="kurta_pixar",
+        prompt="young Indian man in cream kurta",
+        asset_type="prop_organic",
+        pipeline_route="img23d",
+        poly_budget_tris=15000,
+        export_formats=["glb"],
+    )
+    llm = FakeLlmClient(lease_mgr, responses=[spec])
+    blender = FakeBlenderSupervisor(
+        lease_mgr,
+        llm,
+        qa_sequence=[_make_qa_report(score=95.0, passed=True)],
+    )
+    img23d = FakeImg23dRunner(lease_mgr, llm, tmp_path / "img_out")
+
+    pipeline = ProductionPipeline(
+        cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        blender=blender,  # type: ignore[arg-type]
+        img23d=img23d,  # type: ignore[arg-type]
+        gpu_lease=lease_mgr,
+    )
+
+    raw_img = _write_dummy_png(tmp_path / "kurta_raw.jpg")
+    manifest = await pipeline.run_img23d(
+        image_path=raw_img,
+        prompt="young Indian man in cream kurta",
+        stylize_input="pixar",
+        skip_vlm=True,
+        run_id="run_pixar_ext_01",
+    )
+
+    assert manifest.status == "completed"
+    stylized_out = img23d.calls[0]["image_path"]
+    assert stylized_out != raw_img
+    assert Path(stylized_out).name == "kurta_raw_pixar.png"
+    assert Path(stylized_out).is_file()
+    # Since external pixar already stylized the image, worker receives stylize_input='none'.
+    assert img23d.calls[0]["stylize_input"] == "none"
+    base_step = [s for s in manifest.steps if s.stage == "base_gen"][0]
+    assert base_step.artifacts.get("stylized_image") == str(stylized_out)
     assert Path(manifest.exports["glb"]).is_file()
     assert (cfg.artifacts_dir / "run_seq_01" / "spec.json").is_file()
     render_calls = [p for m, p in blender.calls if m == "render_multiview"]
@@ -953,6 +1083,135 @@ async def test_visual_qa_repair_and_budget_degraded_status(tmp_path: Path) -> No
     assert "glb" in manifest.exports
 
 
+@pytest.mark.asyncio
+async def test_stylize_input_pixar_fallback_to_clean_studio(tmp_path: Path) -> None:
+    cfg = _make_config(tmp_path)
+    lease_mgr = TrackingGpuLeaseManager()
+
+    spec = AssetSpec(
+        name="kurta_hero",
+        prompt="young Indian man in cream kurta",
+        asset_type="prop_organic",
+        pipeline_route="img23d",
+        poly_budget_tris=15000,
+        export_formats=["glb"],
+    )
+    llm = FakeLlmClient(lease_mgr, responses=[spec])
+    blender = FakeBlenderSupervisor(
+        lease_mgr,
+        llm,
+        qa_sequence=[_make_qa_report(score=95.0, passed=True)],
+    )
+    img23d = FakeImg23dRunner(lease_mgr, llm, tmp_path / "img_out")
+
+    pipeline = ProductionPipeline(
+        cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        blender=blender,  # type: ignore[arg-type]
+        img23d=img23d,  # type: ignore[arg-type]
+        gpu_lease=lease_mgr,
+    )
+
+    raw_img = _write_dummy_png(tmp_path / "kurta.jpg")
+    manifest = await pipeline.run_img23d(
+        image_path=raw_img,
+        prompt="young Indian man in cream kurta",
+        stylize_input="pixar",
+        skip_vlm=True,
+        run_id="run_pixar_fallback_01",
+    )
+
+    assert manifest.status == "completed"
+    # Fallback does not acquire a stylizer GPU lease and forwards clean_studio to Img23D.
+    assert [owner for owner, action in lease_mgr.history if action == "enter"] == [
+        "plan_llm",
+        "img23d",
+        "cycles_bake",
+    ]
+    assert img23d.calls[0]["image_path"] == raw_img
+    assert img23d.calls[0]["stylize_input"] == "clean_studio"
+    turns = RunStore.resume(cfg.artifacts_dir, "run_pixar_fallback_01").load_turns()
+    assert any(
+        t.role == "tool" and "clean_studio_fallback" in t.prompt_summary
+        for t in turns
+    )
+
+
+@pytest.mark.asyncio
+async def test_stylize_input_pixar_external_cmd_routes_stylized_image(tmp_path: Path) -> None:
+    import sys
+
+    ext_script = tmp_path / "ext_stylizer.py"
+    ext_script.write_text(
+        "\n".join(
+            [
+                "import sys",
+                "from pathlib import Path",
+                "from PIL import Image",
+                "in_p, out_p, prompt_p = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])",
+                "assert in_p.is_file() and prompt_p.is_file()",
+                "out_p.parent.mkdir(parents=True, exist_ok=True)",
+                "Image.new('RGB', (32, 32), (229, 231, 235)).save(out_p, format='PNG')",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    cfg = _make_config(tmp_path).model_copy(
+        update={
+            "stylizer": StylizerConfig(
+                pixar_backend="external_cmd",
+                external_cmd=f'"{sys.executable}" "{ext_script}" {{input}} {{output}} {{prompt_file}}',
+                fallback_to_clean_studio=False,
+            )
+        }
+    )
+    lease_mgr = TrackingGpuLeaseManager()
+
+    spec = AssetSpec(
+        name="kurta_pixar",
+        prompt="young Indian man in cream kurta",
+        asset_type="prop_organic",
+        pipeline_route="img23d",
+        poly_budget_tris=15000,
+        export_formats=["glb"],
+    )
+    llm = FakeLlmClient(lease_mgr, responses=[spec])
+    blender = FakeBlenderSupervisor(
+        lease_mgr,
+        llm,
+        qa_sequence=[_make_qa_report(score=95.0, passed=True)],
+    )
+    img23d = FakeImg23dRunner(lease_mgr, llm, tmp_path / "img_out")
+
+    pipeline = ProductionPipeline(
+        cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        blender=blender,  # type: ignore[arg-type]
+        img23d=img23d,  # type: ignore[arg-type]
+        gpu_lease=lease_mgr,
+    )
+
+    raw_img = _write_dummy_png(tmp_path / "kurta_raw.jpg")
+    manifest = await pipeline.run_img23d(
+        image_path=raw_img,
+        prompt="young Indian man in cream kurta",
+        stylize_input="pixar",
+        skip_vlm=True,
+        run_id="run_pixar_ext_01",
+    )
+
+    assert manifest.status == "completed"
+    stylized_out = img23d.calls[0]["image_path"]
+    assert stylized_out != raw_img
+    assert Path(stylized_out).name == "kurta_raw_pixar.png"
+    assert Path(stylized_out).is_file()
+    # Since external pixar already stylized the image, worker receives stylize_input='none'.
+    assert img23d.calls[0]["stylize_input"] == "none"
+    base_step = [s for s in manifest.steps if s.stage == "base_gen"][0]
+    assert base_step.artifacts.get("stylized_image") == str(stylized_out)
+
+
 def test_cli_doctor_and_bench_smoke(tmp_path: Path) -> None:
     toml_path = tmp_path / "harness.toml"
     blender_exe = tmp_path / "blender.exe"
@@ -1015,6 +1274,7 @@ def test_cli_doctor_and_bench_smoke(tmp_path: Path) -> None:
     assert "5644 MB free" in doc_res.output
     assert "Model Tier: low" in doc_res.output
     assert "Model Tier: high" in doc_res.output
+    assert "Stylizer" in doc_res.output
     assert "Conversations" in doc_res.output
 
     fake_report = BenchmarkReport(

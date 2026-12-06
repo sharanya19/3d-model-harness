@@ -165,9 +165,33 @@ class Img23dRequest(BaseModel):
     remove_bg: bool = True
     delight: bool = False
     bare_first: bool = True
-    stylize_input: Literal["none", "clean_studio"] = "none"
+    stylize_input: Literal["none", "clean_studio", "pixar"] = "none"
     octree_res: int = 256
     seed: int = 42
+
+
+class StylizerRequest(BaseModel):
+    """Versioned input contract for pluggable image stylization pre-processing."""
+
+    schema_version: Literal["1.0"] = SCHEMA_VERSION
+    image_path: str
+    out_dir: str
+    mode: Literal["none", "clean_studio", "pixar"] = "none"
+    prompt: str = ""
+    bg_hex: str = "#E5E7EB"
+    seed: int = 42
+
+
+class StylizerResult(BaseModel):
+    """Versioned output contract emitted by ``ImageStylizer.stylize``."""
+
+    schema_version: Literal["1.0"] = SCHEMA_VERSION
+    output_image_path: str
+    mode: str
+    backend: str
+    elapsed_s: float = 0.0
+    peak_vram_mb: float = 0.0
+    warnings: list[str] = Field(default_factory=list)
 
 
 class ConversationTurn(BaseModel):
