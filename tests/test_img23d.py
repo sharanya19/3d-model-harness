@@ -56,6 +56,8 @@ def test_build_command_defaults_and_flags(tmp_path: Path) -> None:
         "--remove-bg",
         "--no-delight",
         "--bare-first",
+        "--stylize-input",
+        "none",
         "--octree-res",
         "256",
         "--seed",
@@ -71,6 +73,7 @@ def test_build_command_defaults_and_flags(tmp_path: Path) -> None:
         remove_bg=False,
         delight=True,
         bare_first=False,
+        stylize_input="clean_studio",
         octree_res=384,
         seed=1234,
     )
@@ -79,6 +82,7 @@ def test_build_command_defaults_and_flags(tmp_path: Path) -> None:
     assert "--no-remove-bg" in cmd_custom
     assert "--delight" in cmd_custom
     assert "--no-bare-first" in cmd_custom
+    assert cmd_custom[cmd_custom.index("--stylize-input") + 1] == "clean_studio"
     assert cmd_custom[cmd_custom.index("--octree-res") + 1] == "384"
     assert cmd_custom[cmd_custom.index("--seed") + 1] == "1234"
 
@@ -92,6 +96,9 @@ def test_build_command_validates_backend_and_octree(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsupported octree_res"):
         runner.build_command(tmp_path / "a.png", tmp_path / "out", octree_res=512)
+
+    with pytest.raises(ValueError, match="Unsupported stylize_input"):
+        runner.build_command(tmp_path / "a.png", tmp_path / "out", stylize_input="pixar_local")
 
 
 def test_parse_img23d_result_extracts_final_line(tmp_path: Path) -> None:
@@ -179,6 +186,8 @@ def test_worker_parse_args_and_configure_env(tmp_path: Path, monkeypatch: pytest
             "--no-remove-bg",
             "--delight",
             "--no-bare-first",
+            "--stylize-input",
+            "clean_studio",
             "--octree-res",
             "384",
             "--seed",
@@ -191,6 +200,7 @@ def test_worker_parse_args_and_configure_env(tmp_path: Path, monkeypatch: pytest
     assert args.remove_bg is False
     assert args.delight is True
     assert args.bare_first is False
+    assert args.stylize_input == "clean_studio"
     assert args.octree_res == 384
     assert args.seed == 77
 
@@ -235,6 +245,7 @@ async def test_runner_executes_dummy_worker_and_closes_job(
                 "p.add_argument('--remove-bg', action=argparse.BooleanOptionalAction, default=True)",
                 "p.add_argument('--delight', action=argparse.BooleanOptionalAction, default=False)",
                 "p.add_argument('--bare-first', action=argparse.BooleanOptionalAction, default=True)",
+                "p.add_argument('--stylize-input', default='none')",
                 "p.add_argument('--octree-res', type=int, default=256)",
                 "p.add_argument('--seed', type=int, default=42)",
                 "p.add_argument('--repo-root', type=Path, required=True)",
@@ -315,6 +326,7 @@ async def test_runner_generate_from_request(
                 "p.add_argument('--remove-bg', action=argparse.BooleanOptionalAction, default=True)",
                 "p.add_argument('--delight', action=argparse.BooleanOptionalAction, default=False)",
                 "p.add_argument('--bare-first', action=argparse.BooleanOptionalAction, default=True)",
+                "p.add_argument('--stylize-input', default='none')",
                 "p.add_argument('--octree-res', type=int, default=256)",
                 "p.add_argument('--seed', type=int, default=42)",
                 "p.add_argument('--repo-root', type=Path, required=True)",
@@ -329,7 +341,7 @@ async def test_runner_generate_from_request(
                 "  'backend': args.backend,",
                 "  'elapsed_s': 0.02,",
                 "  'peak_vram_mb': 99.0,",
-                "  'warnings': [f'bare_first={args.bare_first}', f'seed={args.seed}'],",
+                "  'warnings': [f'bare_first={args.bare_first}', f'stylize={args.stylize_input}', f'seed={args.seed}'],",
                 "}",
                 "print('IMG23D_RESULT ' + json.dumps(payload), flush=True)",
             ]
@@ -358,6 +370,7 @@ async def test_runner_generate_from_request(
         remove_bg=False,
         delight=True,
         bare_first=False,
+        stylize_input="clean_studio",
         octree_res=384,
         seed=777,
     )
@@ -366,7 +379,71 @@ async def test_runner_generate_from_request(
     assert res.schema_version == "1.0"
     assert res.backend == "triposr"
     assert res.mesh_path == tmp_path / "out_req" / "req_out.glb"
-    assert res.warnings == ["bare_first=False", "seed=777"]
+    assert res.warnings == ["bare_first=False", "stylize=clean_studio", "seed=777"]
+
+
+def test_cutout_hygiene_drops_scraps_defringes_and_pads() -> None:
+    import numpy as np
+    from PIL import Image
+
+    worker = _load_worker_module()
+
+    # Build a 128x128 synthetic RGBA cutout:
+    # - Main 40x40 blue object at [30:70, 30:70] with a 1px white skirt around it
+    # - Detached 6x6 red scrap at [6:12, 90:96]
+    arr = np.zeros((128, 128, 4), dtype=np.uint8)
+    arr[29:71, 29:71] = [255, 255, 255, 255]  # white fringe skirt
+    arr[30:70, 30:70] = [40, 90, 200, 255]    # blue interior subject
+    arr[6:12, 90:96] = [220, 40, 40, 255]     # detached red scrap
+    raw_rgba = Image.fromarray(arr, mode="RGBA")
+
+    cleaned = worker.apply_cutout_hygiene(raw_rgba, margin_ratio=0.11, erode_px=1)
+    assert cleaned.mode == "RGBA"
+    assert cleaned.size[0] == cleaned.size[1]
+
+    c_arr = np.asarray(cleaned)
+    fg = c_arr[:, :, 3] > 0
+    assert fg.any()
+
+    # Detached red scrap was dropped (no red-dominant pixels remain)
+    fg_pixels = c_arr[fg][:, :3]
+    assert not ((fg_pixels[:, 0] > 180) & (fg_pixels[:, 2] < 80)).any()
+
+    # 1px white skirt was eroded + border decontaminated (no pure white pixels remain)
+    assert not ((fg_pixels[:, 0] > 230) & (fg_pixels[:, 1] > 230) & (fg_pixels[:, 2] > 230)).any()
+
+    # Foreground is centered with ~10-12% margin (bbox span ~78% of canvas)
+    ys, xs = np.where(fg)
+    fg_span = max(int(xs.max() - xs.min() + 1), int(ys.max() - ys.min() + 1))
+    margin_frac = (cleaned.size[0] - fg_span) / (2.0 * cleaned.size[0])
+    assert 0.09 <= margin_frac <= 0.14
+
+    # Transparent border RGB and studio RGB composite both use flat #E5E7EB (229, 231, 235)
+    assert tuple(c_arr[0, 0, :3].tolist()) == (229, 231, 235)
+    studio_rgb = worker.composite_studio_rgb(cleaned)
+    assert studio_rgb.mode == "RGB"
+    assert tuple(np.asarray(studio_rgb)[0, 0].tolist()) == (229, 231, 235)
+
+
+def test_clean_studio_stylization_preserves_alpha_and_studio_bg() -> None:
+    import numpy as np
+    from PIL import Image
+
+    worker = _load_worker_module()
+
+    arr = np.zeros((64, 64, 4), dtype=np.uint8)
+    arr[:, :, :3] = [229, 231, 235]
+    # Harshly lit foreground block with extreme bright/dark stripes
+    arr[16:48, 16:48, :3] = [30, 50, 90]
+    arr[20:28, 20:44, :3] = [252, 250, 245]
+    arr[16:48, 16:48, 3] = 255
+    rgba = Image.fromarray(arr, mode="RGBA")
+
+    styled = worker.apply_clean_studio_stylization(rgba)
+    assert styled.mode == "RGBA"
+    s_arr = np.asarray(styled)
+    assert np.array_equal(s_arr[:, :, 3], arr[:, :, 3])
+    assert tuple(s_arr[0, 0, :3].tolist()) == (229, 231, 235)
 
 
 @pytest.mark.asyncio

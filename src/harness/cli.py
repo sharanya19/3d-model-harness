@@ -354,6 +354,16 @@ def img23d(
         help="Generate bare base mesh first with neutral base color if untextured.",
     ),
     delight: bool = typer.Option(False, "--delight", help="Enable albedo / input delighting pass."),
+    octree_res: str = typer.Option(
+        "auto",
+        "--octree-res",
+        help="Hunyuan3D octree resolution: auto | 256 | 384",
+    ),
+    stylize_input: str = typer.Option(
+        "none",
+        "--stylize-input",
+        help="CPU input pre-leveling mode: none | clean_studio",
+    ),
     engine: str | None = typer.Option(
         None,
         "--engine",
@@ -379,6 +389,10 @@ def img23d(
     if not image_path.is_file():
         console.print(f"[red]Image not found:[/red] {image_path}")
         raise typer.Exit(code=2)
+    if octree_res.strip().lower() not in {"auto", "256", "384"}:
+        raise typer.BadParameter("Expected one of: auto, 256, 384", param_hint="--octree-res")
+    if stylize_input not in {"none", "clean_studio"}:
+        raise typer.BadParameter("Expected one of: none, clean_studio", param_hint="--stylize-input")
     cfg = load_config(config_path)
     pipeline = ProductionPipeline(cfg)
     formats = _parse_formats(export_format)
@@ -390,6 +404,8 @@ def img23d(
             detail_backend=detail_backend,
             bare_first=bare_first,
             delight=delight,
+            octree_res=octree_res,
+            stylize_input=stylize_input,
             engine=engine,
             poly_budget=poly_budget,
             skip_vlm=skip_vlm,

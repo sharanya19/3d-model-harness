@@ -22,6 +22,7 @@ Img23dBackend = Literal["triposr", "hunyuan2mini", "hunyuan2mini_paint"]
 _RESULT_PREFIX = "IMG23D_RESULT "
 _VALID_BACKENDS = ("triposr", "hunyuan2mini", "hunyuan2mini_paint")
 _VALID_OCTREE_RES = (256, 384)
+_VALID_STYLIZE_MODES = ("none", "clean_studio")
 
 
 class Img23dError(RuntimeError):
@@ -102,6 +103,7 @@ class Img23dRunner:
         remove_bg: bool = True,
         delight: bool = False,
         bare_first: bool = True,
+        stylize_input: str = "none",
         octree_res: int = 256,
         seed: int = 42,
     ) -> list[str]:
@@ -113,6 +115,10 @@ class Img23dRunner:
         if octree_res not in _VALID_OCTREE_RES:
             raise ValueError(
                 f"Unsupported octree_res {octree_res!r}; expected one of {_VALID_OCTREE_RES}"
+            )
+        if stylize_input not in _VALID_STYLIZE_MODES:
+            raise ValueError(
+                f"Unsupported stylize_input {stylize_input!r}; expected one of {_VALID_STYLIZE_MODES}"
             )
 
         return [
@@ -127,6 +133,8 @@ class Img23dRunner:
             "--remove-bg" if remove_bg else "--no-remove-bg",
             "--delight" if delight else "--no-delight",
             "--bare-first" if bare_first else "--no-bare-first",
+            "--stylize-input",
+            stylize_input,
             "--octree-res",
             str(octree_res),
             "--seed",
@@ -174,6 +182,7 @@ class Img23dRunner:
         remove_bg: bool = True,
         delight: bool = False,
         bare_first: bool = True,
+        stylize_input: str = "none",
         octree_res: int = 256,
         seed: int = 42,
         timeout_s: float = 600.0,
@@ -190,6 +199,7 @@ class Img23dRunner:
             remove_bg=remove_bg,
             delight=delight,
             bare_first=bare_first,
+            stylize_input=stylize_input,
             octree_res=octree_res,
             seed=seed,
         )
@@ -257,6 +267,7 @@ class Img23dRunner:
             remove_bg=request.remove_bg,
             delight=request.delight,
             bare_first=request.bare_first,
+            stylize_input=request.stylize_input,
             octree_res=request.octree_res,
             seed=request.seed,
             timeout_s=timeout_s,

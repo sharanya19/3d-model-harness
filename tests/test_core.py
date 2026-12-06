@@ -71,6 +71,17 @@ class TestFlattenJsonSchema:
             assert "$defs" not in node
             assert "definitions" not in node
 
+    def test_img23d_request_stylize_input_schema(self) -> None:
+        schema = flatten_json_schema(Img23dRequest)
+        assert schema["additionalProperties"] is False
+        stylize_prop = schema["properties"]["stylize_input"]
+        assert stylize_prop["enum"] == ["none", "clean_studio"]
+        assert stylize_prop["default"] == "none"
+
+        req = Img23dRequest(image_path=Path("in.png"), out_dir=Path("out"))
+        assert req.schema_version == SCHEMA_VERSION
+        assert req.stylize_input == "none"
+
     def test_strict_additional_properties_and_open_dict_preserved(self) -> None:
         action_schema = flatten_json_schema(AgentAction)
         assert action_schema["additionalProperties"] is False

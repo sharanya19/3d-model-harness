@@ -165,6 +165,7 @@ class Img23dRequest(BaseModel):
     remove_bg: bool = True
     delight: bool = False
     bare_first: bool = True
+    stylize_input: Literal["none", "clean_studio"] = "none"
     octree_res: int = 256
     seed: int = 42
 

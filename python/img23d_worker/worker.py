@@ -54,6 +54,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Generate bare base geometry first before attaching accessories/details",
     )
     parser.add_argument(
+        "--stylize-input",
+        choices=["none", "clean_studio"],
+        default="none",
+        help="Optional 0-VRAM CPU cleanup/studio leveling pass before 3D generation",
+    )
+    parser.add_argument(
         "--octree-res",
         type=int,
         choices=[256, 384],
@@ -197,6 +203,295 @@ def _replace_property_getter(instance: Any, property_name: str, new_getter: Any)
     return instance
 
 
+STUDIO_BG_RGB: tuple[int, int, int] = (229, 231, 235)
+
+
+def _keep_largest_fg_component(fg_mask: Any, np_mod: Any) -> Any:
+    """Return boolean mask keeping only the largest connected foreground component."""
+    if not bool(fg_mask.any()):
+        return fg_mask
+
+    try:
+        from scipy import ndimage as _ndi
+
+        structure = np_mod.ones((3, 3), dtype=int)
+        labeled, num_features = _ndi.label(fg_mask, structure=structure)
+        if num_features <= 1:
+            return fg_mask
+        counts = np_mod.bincount(labeled.ravel())
+        counts[0] = 0
+        best_label = int(counts.argmax())
+        return labeled == best_label
+    except ImportError:
+        pass
+
+    from collections import deque
+
+    h, w = fg_mask.shape
+    visited = np_mod.zeros((h, w), dtype=bool)
+    best_pixels: list[tuple[int, int]] = []
+    ys, xs = np_mod.where(fg_mask)
+    for sy_raw, sx_raw in zip(ys.tolist(), xs.tolist()):
+        if visited[sy_raw, sx_raw]:
+            continue
+        comp: list[tuple[int, int]] = []
+        q: deque[tuple[int, int]] = deque([(sy_raw, sx_raw)])
+        visited[sy_raw, sx_raw] = True
+        while q:
+            cy, cx = q.popleft()
+            comp.append((cy, cx))
+            for dy in (-1, 0, 1):
+                ny = cy + dy
+                if ny < 0 or ny >= h:
+                    continue
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    nx = cx + dx
+                    if 0 <= nx < w and not visited[ny, nx] and fg_mask[ny, nx]:
+                        visited[ny, nx] = True
+                        q.append((ny, nx))
+        if len(comp) > len(best_pixels):
+            best_pixels = comp
+
+    out = np_mod.zeros((h, w), dtype=bool)
+    if best_pixels:
+        py = np_mod.array([p[0] for p in best_pixels], dtype=np_mod.intp)
+        px = np_mod.array([p[1] for p in best_pixels], dtype=np_mod.intp)
+        out[py, px] = True
+    return out
+
+
+def _erode_alpha_mask(
+    alpha_u8: Any, erode_px: int, np_mod: Any, Image_mod: Any, ImageFilter_mod: Any
+) -> Any:
+    """Erode alpha channel by ``erode_px`` pixels while guarding against empty collapse."""
+    if erode_px <= 0:
+        return alpha_u8
+    eroded_img = Image_mod.fromarray(alpha_u8, mode="L").filter(
+        ImageFilter_mod.MinFilter(size=2 * erode_px + 1)
+    )
+    eroded = np_mod.asarray(eroded_img, dtype=np_mod.uint8)
+    if not bool((eroded > 0).any()):
+        return alpha_u8
+    return eroded
+
+
+def _decontaminate_border_colors(
+    rgb_u8: Any,
+    alpha_u8: Any,
+    erode_px: int,
+    np_mod: Any,
+    Image_mod: Any,
+    ImageFilter_mod: Any,
+) -> Any:
+    """Replace bright/fringe border RGB near the cutout edge with interior foreground RGB."""
+    fg = alpha_u8 > 0
+    if not bool(fg.any()):
+        return rgb_u8
+
+    interior_pad = max(1, erode_px + 1)
+    interior_img = Image_mod.fromarray(
+        (fg.astype(np_mod.uint8) * 255), mode="L"
+    ).filter(ImageFilter_mod.MinFilter(size=2 * interior_pad + 1))
+    interior = np_mod.asarray(interior_img, dtype=np_mod.uint8) > 128
+    border = fg & (~interior)
+
+    out_rgb = rgb_u8.copy()
+    if bool(interior.any()) and bool(border.any()):
+        filled = False
+        try:
+            from scipy import ndimage as _ndi
+
+            indices = _ndi.distance_transform_edt(
+                ~interior, return_distances=False, return_indices=True
+            )
+            by, bx = np_mod.where(border)
+            ny = indices[0, by, bx]
+            nx = indices[1, by, bx]
+            out_rgb[by, bx] = rgb_u8[ny, nx]
+            filled = True
+        except ImportError:
+            pass
+
+        if not filled:
+            mask_f = interior.astype(np_mod.float32)
+            weight_img = Image_mod.fromarray(
+                (mask_f * 255.0).astype(np_mod.uint8), mode="L"
+            ).filter(ImageFilter_mod.BoxBlur(radius=interior_pad + 2))
+            weight = np_mod.asarray(weight_img, dtype=np_mod.float32) / 255.0
+            for ch in range(3):
+                masked_ch = Image_mod.fromarray(
+                    (rgb_u8[:, :, ch].astype(np_mod.float32) * mask_f).astype(
+                        np_mod.uint8
+                    ),
+                    mode="L",
+                ).filter(ImageFilter_mod.BoxBlur(radius=interior_pad + 2))
+                ch_avg = np_mod.asarray(masked_ch, dtype=np_mod.float32)
+                valid = border & (weight > 1e-4)
+                out_rgb[valid, ch] = np_mod.clip(
+                    ch_avg[valid] / weight[valid], 0.0, 255.0
+                ).astype(np_mod.uint8)
+
+    # Set transparent pixels to clean #E5E7EB RGB so resizing never bleeds black/white fringes.
+    out_rgb[~fg] = np_mod.array(STUDIO_BG_RGB, dtype=np_mod.uint8)
+    return out_rgb
+
+
+def apply_cutout_hygiene(
+    rgba_img: Any,
+    *,
+    margin_ratio: float = 0.11,
+    erode_px: int | None = None,
+    np_mod: Any | None = None,
+    Image_mod: Any | None = None,
+    ImageFilter_mod: Any | None = None,
+) -> Any:
+    """Clean RGBA cutout on CPU: largest component, 1-2px erosion, border defringe, 10-12% #E5E7EB pad."""
+    if np_mod is None:
+        import numpy as np_mod
+    if Image_mod is None or ImageFilter_mod is None:
+        from PIL import Image as Image_mod, ImageFilter as ImageFilter_mod
+
+    rgba = rgba_img.convert("RGBA")
+    arr = np_mod.asarray(rgba, dtype=np_mod.uint8).copy()
+    h, w = arr.shape[:2]
+
+    fg_mask = arr[:, :, 3] > 127
+    if not bool(fg_mask.any()):
+        fg_mask = arr[:, :, 3] > 0
+    if not bool(fg_mask.any()):
+        return rgba
+
+    # 1) Keep only largest connected foreground component (drops detached scraps/clutter).
+    largest_mask = _keep_largest_fg_component(fg_mask, np_mod)
+    arr[~largest_mask, 3] = 0
+
+    # 2) Erode 1-2 px on alpha and decontaminate edge RGB colors.
+    if erode_px is None:
+        erode_px = min(2, max(1, min(h, w) // 256))
+    eroded_alpha = _erode_alpha_mask(
+        arr[:, :, 3], erode_px, np_mod, Image_mod, ImageFilter_mod
+    )
+    clean_rgb = _decontaminate_border_colors(
+        arr[:, :, :3], eroded_alpha, erode_px, np_mod, Image_mod, ImageFilter_mod
+    )
+
+    clean_arr = np_mod.dstack([clean_rgb, eroded_alpha])
+    clean_rgba = Image_mod.fromarray(clean_arr, mode="RGBA")
+
+    # 3) Tight-crop and center on square canvas with 10-12% margin and #E5E7EB transparent fill.
+    ys, xs = np_mod.where(eroded_alpha > 0)
+    if len(xs) == 0:
+        return clean_rgba
+
+    x0, x1 = int(xs.min()), int(xs.max())
+    y0, y1 = int(ys.min()), int(ys.max())
+    cropped = clean_rgba.crop((x0, y0, x1 + 1, y1 + 1))
+    cw, ch = cropped.size
+
+    fg_fraction = max(0.5, 1.0 - 2.0 * float(margin_ratio))
+    canvas_side = max(cw, ch, int(round(max(cw, ch) / fg_fraction)))
+    canvas = Image_mod.new("RGBA", (canvas_side, canvas_side), (*STUDIO_BG_RGB, 0))
+    ox = (canvas_side - cw) // 2
+    oy = (canvas_side - ch) // 2
+    canvas.paste(cropped, (ox, oy), cropped)
+    return canvas
+
+
+def composite_studio_rgb(
+    rgba_img: Any,
+    *,
+    bg_rgb: tuple[int, int, int] = STUDIO_BG_RGB,
+    np_mod: Any | None = None,
+    Image_mod: Any | None = None,
+) -> Any:
+    """Alpha-composite an RGBA cutout onto flat #E5E7EB (229, 231, 235) RGB."""
+    if np_mod is None:
+        import numpy as np_mod
+    if Image_mod is None:
+        from PIL import Image as Image_mod
+
+    rgba = rgba_img.convert("RGBA")
+    arr = np_mod.asarray(rgba, dtype=np_mod.float32) / 255.0
+    alpha = arr[:, :, 3:4]
+    bg = np_mod.array(bg_rgb, dtype=np_mod.float32).reshape(1, 1, 3) / 255.0
+    comp = arr[:, :, :3] * alpha + bg * (1.0 - alpha)
+    return Image_mod.fromarray(np_mod.clip(comp * 255.0, 0.0, 255.0).astype(np_mod.uint8), "RGB")
+
+
+def apply_clean_studio_stylization(
+    img: Any,
+    *,
+    np_mod: Any | None = None,
+    Image_mod: Any | None = None,
+    ImageFilter_mod: Any | None = None,
+) -> Any:
+    """0-VRAM CPU studio cleanup: edge-preserving smoothing + gentle luminance leveling."""
+    if np_mod is None:
+        import numpy as np_mod
+    if Image_mod is None or ImageFilter_mod is None:
+        from PIL import Image as Image_mod, ImageFilter as ImageFilter_mod
+
+    has_alpha = img.mode == "RGBA"
+    rgba = img.convert("RGBA")
+    arr = np_mod.asarray(rgba, dtype=np_mod.uint8).copy()
+    alpha_u8 = arr[:, :, 3]
+    fg = alpha_u8 > 0
+    if not bool(fg.any()):
+        return img
+
+    rgb = arr[:, :, :3]
+
+    # Edge-preserving smoothing (bilateral when cv2 is available, else Pillow median + subtle unsharp).
+    smoothed = None
+    try:
+        import cv2 as _cv2
+
+        bgr = _cv2.cvtColor(rgb, _cv2.COLOR_RGB2BGR)
+        bgr_smooth = _cv2.bilateralFilter(bgr, d=7, sigmaColor=28, sigmaSpace=28)
+        smoothed = _cv2.cvtColor(bgr_smooth, _cv2.COLOR_BGR2RGB)
+    except ImportError:
+        pass
+
+    if smoothed is None:
+        pil_rgb = Image_mod.fromarray(rgb, mode="RGB")
+        pil_med = pil_rgb.filter(ImageFilter_mod.MedianFilter(size=3))
+        pil_sharp = pil_med.filter(
+            ImageFilter_mod.UnsharpMask(radius=1.0, percent=60, threshold=4)
+        )
+        smoothed = np_mod.asarray(pil_sharp, dtype=np_mod.uint8)
+
+    # Gentle shadow lift & highlight roll-off on foreground luminance while preserving chroma.
+    fg_f = smoothed.astype(np_mod.float32) / 255.0
+    lum = 0.2126 * fg_f[:, :, 0] + 0.7152 * fg_f[:, :, 1] + 0.0722 * fg_f[:, :, 2]
+    fg_lums = lum[fg]
+    if fg_lums.size > 0:
+        p05 = float(np_mod.percentile(fg_lums, 5))
+        p95 = float(np_mod.percentile(fg_lums, 95))
+        if p95 - p05 > 0.08:
+            # Lift deep shadows slightly toward 0.14 and soft-clamp harsh highlights toward 0.90.
+            target_lum = np_mod.clip(
+                0.14 + (lum - p05) * (0.76 / (p95 - p05)),
+                0.04,
+                0.92,
+            )
+            scale = np_mod.where(lum > 1e-4, target_lum / np_mod.maximum(lum, 1e-4), 1.0)
+            scale = np_mod.clip(0.55 + 0.45 * scale, 0.75, 1.35)
+            leveled = np_mod.clip(fg_f * scale[:, :, None], 0.0, 1.0)
+            rgb_out = (leveled * 255.0).astype(np_mod.uint8)
+        else:
+            rgb_out = smoothed
+    else:
+        rgb_out = smoothed
+
+    rgb_out[~fg] = np_mod.array(STUDIO_BG_RGB, dtype=np_mod.uint8)
+    out_rgba = Image_mod.fromarray(np_mod.dstack([rgb_out, alpha_u8]), mode="RGBA")
+    if has_alpha:
+        return out_rgba
+    return composite_studio_rgb(out_rgba, np_mod=np_mod, Image_mod=Image_mod)
+
+
 def _remove_background(
     image_path: Path,
     out_dir: Path,
@@ -205,35 +500,36 @@ def _remove_background(
     Image: Any,
     warnings: list[str],
 ) -> tuple[Any, Path]:
-    """Run background removal via cached bria-rmbg.onnx (or preserve existing alpha)."""
+    """Run background removal via cached bria-rmbg.onnx and apply CPU cutout hygiene."""
     raw_img = Image.open(image_path)
+    fg_rgba = None
     if raw_img.mode == "RGBA":
         alpha = np.asarray(raw_img)[:, :, 3]
         if int(alpha.min()) < 250:
-            cutout_path = out_dir / f"{stem}_cutout.png"
-            raw_img.save(cutout_path, format="PNG")
+            fg_rgba = raw_img
             warnings.append("Input image already contained alpha channel; skipped rembg.")
-            return raw_img, cutout_path
 
-    import rembg
+    if fg_rgba is None:
+        import rembg
 
-    session = None
-    try:
-        session = rembg.new_session("bria-rmbg")
-    except Exception as exc:
-        warnings.append(f"bria-rmbg session unavailable ({exc}); falling back to u2net.")
-        session = rembg.new_session("u2net")
+        session = None
+        try:
+            session = rembg.new_session("bria-rmbg")
+        except Exception as exc:
+            warnings.append(f"bria-rmbg session unavailable ({exc}); falling back to u2net.")
+            session = rembg.new_session("u2net")
 
-    try:
-        fg_rgba = rembg.remove(
-            raw_img.convert("RGB"),
-            session=session,
-            bgcolor=[255, 255, 255, 0],
-        ).convert("RGBA")
-    finally:
-        del session
-        gc.collect()
+        try:
+            fg_rgba = rembg.remove(
+                raw_img.convert("RGB"),
+                session=session,
+                bgcolor=[255, 255, 255, 0],
+            ).convert("RGBA")
+        finally:
+            del session
+            gc.collect()
 
+    fg_rgba = apply_cutout_hygiene(fg_rgba, np_mod=np, Image_mod=Image)
     cutout_path = out_dir / f"{stem}_cutout.png"
     fg_rgba.save(cutout_path, format="PNG")
     return fg_rgba, cutout_path
@@ -490,7 +786,8 @@ def _run_hunyuan_paint(
         def __call__(self, image: Any) -> Any:
             if image.mode == "RGBA":
                 arr = np.array(image).astype(np.float32) / 255.0
-                rgb = arr[:, :, :3] * arr[:, :, 3:4] + (1.0 - arr[:, :, 3:4])
+                bg = np.array(STUDIO_BG_RGB, dtype=np.float32).reshape(1, 1, 3) / 255.0
+                rgb = arr[:, :, :3] * arr[:, :, 3:4] + (1.0 - arr[:, :, 3:4]) * bg
                 return Image.fromarray((rgb * 255.0).astype(np.uint8), "RGB")
             return image.convert("RGB")
 
@@ -582,7 +879,7 @@ def main(argv: list[str] | None = None) -> int:
     warnings: list[str] = []
     print(
         f"[img23d-worker] backend={args.backend} bare_first={args.bare_first} "
-        f"octree_res={args.octree_res} seed={args.seed}",
+        f"stylize_input={args.stylize_input} octree_res={args.octree_res} seed={args.seed}",
         flush=True,
     )
     _enforce_vram_ceiling(
@@ -597,6 +894,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         rgba_img = Image.open(image_path).convert("RGBA")
+
+    if args.stylize_input == "clean_studio":
+        rgba_img = apply_clean_studio_stylization(rgba_img, np_mod=np, Image_mod=Image)
+        if cutout_path is not None:
+            rgba_img.save(cutout_path, format="PNG")
 
     peak_vram_mb = 0.0
     texture_paths: list[Path] = []

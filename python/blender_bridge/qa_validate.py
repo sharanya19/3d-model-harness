@@ -677,6 +677,9 @@ def handle_validate_qa(params: dict[str, Any] | None = None) -> dict[str, Any]:
     require_watertight = bool(opts.get("require_watertight", True))
     expected_dimensions_m: list[float] | None = opts.get("expected_dimensions_m")
     dim_tolerance_ratio = float(opts.get("dim_tolerance_ratio", 0.25))
+    check_primary_dim_only = bool(opts.get("check_primary_dim_only", False))
+    raw_primary_axis = opts.get("primary_dim_axis")
+    primary_dim_axis: int | None = int(raw_primary_axis) if raw_primary_axis is not None else None
     pivot_mode = str(opts.get("pivot_mode", "bottom_center"))
     check_rigging = bool(opts.get("check_rigging", False))
     allow_ngons = bool(opts.get("allow_ngons", False))
@@ -684,6 +687,8 @@ def handle_validate_qa(params: dict[str, Any] | None = None) -> dict[str, Any]:
     require_materials = bool(opts.get("require_materials", True))
     asset_name_override = opts.get("asset_name")
 
+    if primary_dim_axis is not None and primary_dim_axis not in (0, 1, 2):
+        raise ValueError(f"Unsupported primary_dim_axis: {primary_dim_axis} (expected 0, 1, 2, or None)")
     if pivot_mode not in {"bottom_center", "centroid"}:
         raise ValueError(f"Unsupported pivot_mode: {pivot_mode}")
 
@@ -944,14 +949,31 @@ def handle_validate_qa(params: dict[str, Any] | None = None) -> dict[str, Any]:
         if expected_dimensions_m is not None:
             if len(expected_dimensions_m) != 3:
                 raise ValueError("expected_dimensions_m must be a 3-element [x, y, z] list")
-            for axis_name, actual, expected in zip(("X", "Y", "Z"), dims, expected_dimensions_m):
+            if check_primary_dim_only:
+                if primary_dim_axis is not None:
+                    axis_name = ("X", "Y", "Z")[primary_dim_axis]
+                    actual = dims[primary_dim_axis]
+                    expected = float(expected_dimensions_m[primary_dim_axis])
+                else:
+                    axis_name = "max_dim"
+                    actual = max(dims) if dims else 0.0
+                    expected = max(float(v) for v in expected_dimensions_m)
                 if expected > 1e-6:
-                    rel_err = abs(actual - float(expected)) / float(expected)
+                    rel_err = abs(actual - expected) / expected
                     if rel_err > dim_tolerance_ratio:
                         dims_ok = False
                         dim_errors.append(
-                            f"{axis_name}={actual:.3f}m vs expected {float(expected):.3f}m (+-{dim_tolerance_ratio * 100:.0f}%)"
+                            f"{axis_name}={actual:.3f}m vs expected {expected:.3f}m (+-{dim_tolerance_ratio * 100:.0f}%)"
                         )
+            else:
+                for axis_name, actual, expected in zip(("X", "Y", "Z"), dims, expected_dimensions_m):
+                    if expected > 1e-6:
+                        rel_err = abs(actual - float(expected)) / float(expected)
+                        if rel_err > dim_tolerance_ratio:
+                            dims_ok = False
+                            dim_errors.append(
+                                f"{axis_name}={actual:.3f}m vs expected {float(expected):.3f}m (+-{dim_tolerance_ratio * 100:.0f}%)"
+                            )
 
         winding_sign = (
             1.0 if total_signed_volume > 1e-9 else (-1.0 if total_signed_volume < -1e-9 else 0.0)

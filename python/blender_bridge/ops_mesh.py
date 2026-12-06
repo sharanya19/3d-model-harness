@@ -1425,6 +1425,32 @@ def _configure_decimate_protection(
     return True
 
 
+def _cleanup_after_decimate(obj: bpy.types.Object) -> None:
+    """Remove doubles/degenerate/zero-area faces after DECIMATE while preserving UVs."""
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    try:
+        uv_layers = list(bm.loops.layers.uv)
+        if len(bm.verts) > 0:
+            bmesh.ops.remove_doubles(bm, verts=list(bm.verts), dist=1e-5)
+        if len(bm.edges) > 0:
+            bmesh.ops.dissolve_degenerate(bm, dist=1e-5, edges=list(bm.edges))
+        zero_faces = [f for f in bm.faces if f.calc_area() < 1e-8]
+        if zero_faces:
+            bmesh.ops.delete(bm, geom=zero_faces, context="FACES")
+        if uv_layers:
+            _mark_uv_discontinuity_seams(bm, uv_layers)
+        if len(bm.faces) > 0:
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+        bm.normal_update()
+        bm.to_mesh(obj.data)
+    finally:
+        bm.free()
+
+    obj.data.validate(verbose=False)
+    obj.data.update()
+
+
 def _run_decimate_collapse(
     obj: bpy.types.Object,
     target_tris: int,
@@ -1445,6 +1471,7 @@ def _run_decimate_collapse(
         with _temp_override(active_obj=obj, selected_objs=[obj]):
             bpy.ops.object.modifier_apply(modifier=mod.name)
         bpy.context.view_layer.update()
+        _cleanup_after_decimate(obj)
     _apply_smooth_with_weighted_normals(obj, angle_deg=smooth_angle_deg)
 
 
@@ -1574,12 +1601,14 @@ def handle_retopo_mesh(params: dict[str, Any]) -> dict[str, Any]:
                         },
                     )
                     with _temp_override(active_obj=obj, selected_objs=[obj]):
-                        bpy.ops.object.quadriflow_remesh(**qf_kwargs)
+                        ret = bpy.ops.object.quadriflow_remesh(**qf_kwargs)
                     bpy.context.view_layer.update()
+                    if ret != {"FINISHED"}:
+                        qf_failed_reason = f"quadriflow_remesh returned {ret!r}"
                 except Exception as exc:
                     qf_failed_reason = f"quadriflow_remesh raised {type(exc).__name__}: {exc}"
 
-                # 3. Validate QuadriFlow result (faces > 0, non_manifold == 0, bbox volume delta < 25%)
+                # 3. Validate QuadriFlow result (faces > 0, non_manifold == 0, bbox volume delta < 25%, within 1.15x target_tris)
                 if qf_failed_reason is None:
                     post_qf = _mesh_topology_stats(obj)
                     dst_min, dst_max = _world_aabb([obj])
@@ -1590,8 +1619,13 @@ def handle_retopo_mesh(params: dict[str, Any]) -> dict[str, Any]:
                         if use_preserve_boundary
                         else post_qf["non_manifold_edges"]
                     )
+                    max_allowed_tris = int(target_tris * 1.15)
                     if post_qf["faces"] <= 0:
                         qf_failed_reason = "QuadriFlow produced 0 faces"
+                    elif post_qf["tris"] > max_allowed_tris:
+                        qf_failed_reason = (
+                            f"QuadriFlow tris {post_qf['tris']} > {max_allowed_tris} (1.15x target_tris={target_tris})"
+                        )
                     elif nm_count > 0:
                         qf_failed_reason = f"QuadriFlow produced {nm_count} non-manifold edges"
                     elif vol_delta >= volume_delta_limit:

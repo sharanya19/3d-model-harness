@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
+import inspect
 import json
 from pathlib import Path
 import re
 import time
 from typing import Any, Literal
+
+import numpy as np
+from PIL import Image
 
 from harness.artifacts import RunManifest, RunStore
 from harness.blender.supervisor import BlenderSupervisor
@@ -102,6 +107,55 @@ def _normalize_dimensions_m(dimensions_m: list[float], *, is_character: bool) ->
     return dims
 
 
+def _resolve_octree_res(
+    octree_res: str | int,
+    *,
+    prompt: str = "",
+    image_path: Path | None = None,
+) -> int:
+    """Resolve ``auto | 256 | 384`` into a valid Hunyuan3D octree resolution."""
+    if isinstance(octree_res, int) and not isinstance(octree_res, bool):
+        if octree_res not in (256, 384):
+            raise ValueError(f"Unsupported octree_res {octree_res!r}; expected 256 or 384")
+        return octree_res
+    raw = str(octree_res).strip().lower()
+    if raw in ("256", "384"):
+        return int(raw)
+    if raw == "auto":
+        combined = f"{prompt} {image_path.stem if image_path else ''}".lower()
+        return 384 if any(kw in combined for kw in ("head", "bust", "portrait", "face")) else 256
+    raise ValueError(f"Unsupported octree_res {octree_res!r}; expected 'auto', '256', or '384'")
+
+
+def _albedo_has_specular_hotspots(albedo_path: Path) -> bool:
+    """Return True if >5% of non-black/non-transparent pixels exceed 0.92 luminance."""
+    if not albedo_path.is_file():
+        return False
+    try:
+        with Image.open(albedo_path) as raw_img:
+            arr = np.asarray(raw_img.convert("RGBA"), dtype=np.float32) / 255.0
+    except Exception:
+        return False
+    valid = (arr[..., 3] > (16.0 / 255.0)) & (np.max(arr[..., :3], axis=-1) > (10.0 / 255.0))
+    if not np.any(valid):
+        return False
+    lum = 0.2126 * arr[..., 0] + 0.7152 * arr[..., 1] + 0.0722 * arr[..., 2]
+    return bool(np.mean(lum[valid] > 0.92) > 0.05)
+
+
+def _action_signature(action: AgentAction) -> tuple[str, str | None, str]:
+    """Canonical hashable key for deduplicating repeated GeoQA repair actions."""
+    if action.action_type == "tier1_op":
+        params_key = json.dumps(
+            action.op_params or {},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        )
+        return (action.action_type, action.op_name, params_key)
+    return (action.action_type, action.op_name, (action.bpy_code or "").strip())
+
+
 def _pick_primary_mesh_names(
     scene_summary: dict[str, Any],
     preferred_names: list[str] | None = None,
@@ -178,6 +232,8 @@ class ProductionPipeline:
         detail_backend: str | None = None,
         bare_first: bool = True,
         delight: bool = False,
+        octree_res: str | int = "auto",
+        stylize_input: str = "none",
         engine: str | None = None,
         poly_budget: int | None = None,
         skip_vlm: bool = False,
@@ -188,6 +244,15 @@ class ProductionPipeline:
         run_id: str | None = None,
     ) -> RunManifest:
         """Execute all 6 stages for a text or image-to-3D asset request."""
+        if stylize_input not in ("none", "clean_studio"):
+            raise ValueError(
+                f"Unsupported stylize_input {stylize_input!r}; expected 'none' or 'clean_studio'"
+            )
+        resolved_octree = _resolve_octree_res(
+            octree_res,
+            prompt=prompt,
+            image_path=image_path,
+        )
         profile = self.config.resolve_model_profile(model_tier)
         eff_backend = backend or self.config.default_img23d_backend
         store = RunStore.create(
@@ -203,6 +268,8 @@ class ProductionPipeline:
             "detail_backend": detail_backend,
             "bare_first": bare_first,
             "delight": delight,
+            "octree_res": resolved_octree,
+            "stylize_input": stylize_input,
             "engine": engine or self.config.default_engine,
             "poly_budget": poly_budget,
             "skip_vlm": skip_vlm,
@@ -245,6 +312,8 @@ class ProductionPipeline:
                 detail_backend=detail_backend,
                 bare_first=bare_first,
                 delight=delight,
+                octree_res=resolved_octree,
+                stylize_input=stylize_input,
                 skip_vlm=skip_vlm,
                 rig=rig,
             )
@@ -292,6 +361,8 @@ class ProductionPipeline:
         detail_backend: str | None = None,
         bare_first: bool = True,
         delight: bool = False,
+        octree_res: str | int = "auto",
+        stylize_input: str = "none",
         engine: str | None = None,
         poly_budget: int | None = None,
         skip_vlm: bool = False,
@@ -310,6 +381,8 @@ class ProductionPipeline:
             detail_backend=detail_backend,
             bare_first=bare_first,
             delight=delight,
+            octree_res=octree_res,
+            stylize_input=stylize_input,
             engine=engine,
             poly_budget=poly_budget,
             skip_vlm=skip_vlm,
@@ -346,6 +419,8 @@ class ProductionPipeline:
         detail_backend = options.get("detail_backend")
         bare_first = bool(options.get("bare_first", True))
         delight = bool(options.get("delight", False))
+        octree_res = int(options.get("octree_res", 256))
+        stylize_input = str(options.get("stylize_input", "none"))
         rig = bool(options.get("rig", False))
 
         completed = set(store.manifest.completed_stages)
@@ -399,6 +474,8 @@ class ProductionPipeline:
                 detail_backend=detail_backend,
                 bare_first=bare_first,
                 delight=delight,
+                octree_res=octree_res,
+                stylize_input=stylize_input,
                 skip_vlm=effective_skip_vlm,
                 rig=rig,
             )
@@ -582,6 +659,8 @@ class ProductionPipeline:
         detail_backend: str | None,
         bare_first: bool,
         delight: bool,
+        octree_res: int = 256,
+        stylize_input: str = "none",
         skip_vlm: bool,
         rig: bool,
     ) -> RunManifest:
@@ -599,6 +678,8 @@ class ProductionPipeline:
                 detail_backend=detail_backend,
                 bare_first=bare_first,
                 delight=delight,
+                octree_res=octree_res,
+                stylize_input=stylize_input,
             )
             if preferred_meshes:
                 opts = self._load_run_options(store)
@@ -670,6 +751,8 @@ class ProductionPipeline:
         detail_backend: str | None,
         bare_first: bool,
         delight: bool,
+        octree_res: int = 256,
+        stylize_input: str = "none",
     ) -> tuple[Path, list[str]]:
         step_idx, _step_dir = store.next_step_dir("base_gen")
 
@@ -682,6 +765,8 @@ class ProductionPipeline:
                 remove_bg=True,
                 delight=delight,
                 bare_first=bare_first,
+                stylize_input=stylize_input,  # type: ignore[arg-type]
+                octree_res=octree_res,
             )
             async with self.gpu_lease.acquire(
                 owner="img23d",
@@ -693,6 +778,8 @@ class ProductionPipeline:
                     backend=backend,
                     delight=delight,
                     bare_first=bare_first,
+                    octree_res=octree_res,
+                    stylize_input=stylize_input,
                 )
 
             store.append_turn(
@@ -701,7 +788,10 @@ class ProductionPipeline:
                     role="tool",
                     model_tier=profile.name,
                     model_id=img_result.backend,
-                    prompt_summary=f"Img23D primary ({img_result.backend}, bare_first={bare_first})",
+                    prompt_summary=(
+                        f"Img23D primary ({img_result.backend}, octree={octree_res}, "
+                        f"stylize={stylize_input}, bare_first={bare_first})"
+                    ),
                     payload=img_result.model_dump(mode="json"),
                     vram_peak_mb=int(round(img_result.peak_vram_mb)),
                     elapsed_s=img_result.elapsed_s,
@@ -739,6 +829,8 @@ class ProductionPipeline:
                         backend=detail_backend,
                         delight=delight,
                         bare_first=False,
+                        octree_res=octree_res,
+                        stylize_input=stylize_input,
                     )
 
                 store.append_turn(
@@ -938,6 +1030,7 @@ class ProductionPipeline:
         )
 
         bake_maps: dict[str, str] = {}
+        is_matte_organic = is_character or spec.asset_type == "prop_organic"
         if lowpoly_name is not None:
             bake_params: dict[str, Any] = {
                 "lowpoly_name": lowpoly_name,
@@ -947,6 +1040,9 @@ class ProductionPipeline:
             }
             if highpoly_name is not None:
                 bake_params["highpoly_name"] = highpoly_name
+            if is_matte_organic:
+                bake_params["roughness_base"] = 0.72
+                bake_params["metallic_base"] = 0.0
 
             async with self.gpu_lease.acquire(
                 owner="cycles_bake",
@@ -965,7 +1061,11 @@ class ProductionPipeline:
             }
 
             albedo_path = bake_maps.get("albedo")
-            if delight and albedo_path:
+            should_delight = bool(
+                albedo_path
+                and (delight or _albedo_has_specular_hotspots(Path(albedo_path)))
+            )
+            if should_delight and albedo_path:
                 delight_res = await self.blender.call(
                     "delight_albedo_cpu",
                     {
@@ -979,7 +1079,12 @@ class ProductionPipeline:
                 )
                 bake_maps["albedo"] = albedo_path
 
-            mat_params: dict[str, Any] = {"object_names": [lowpoly_name]}
+            mat_params: dict[str, Any] = {
+                "object_names": [lowpoly_name],
+                "lock_agx": True,
+            }
+            if is_matte_organic:
+                mat_params["material_preset"] = "matte_fabric"
             for key in ("albedo", "normal", "roughness", "metallic", "ao", "orm"):
                 if bake_maps.get(key):
                     mat_params[f"{key}_path"] = bake_maps[key]
@@ -1021,17 +1126,18 @@ class ProductionPipeline:
     # ------------------------------------------------------------------
 
     async def _run_validate_qa(self, spec: AssetSpec, *, rig: bool) -> QaReport:
-        raw = await self.blender.call(
-            "validate_qa",
-            {
-                "poly_budget_tris": spec.poly_budget_tris,
-                "require_watertight": spec.require_watertight,
-                "expected_dimensions_m": spec.dimensions_m,
-                "pivot_mode": spec.pivot_mode,
-                "check_rigging": bool(rig),
-                "asset_name": spec.name,
-            },
-        )
+        params: dict[str, Any] = {
+            "poly_budget_tris": spec.poly_budget_tris,
+            "require_watertight": spec.require_watertight,
+            "expected_dimensions_m": spec.dimensions_m,
+            "pivot_mode": spec.pivot_mode,
+            "check_rigging": bool(rig),
+            "asset_name": spec.name,
+        }
+        if spec.pipeline_route in {"img23d", "hybrid"}:
+            params["check_primary_dim_only"] = True
+            params["primary_dim_axis"] = 2 if (rig or _is_character_spec(spec)) else None
+        raw = await self.blender.call("validate_qa", params)
         return QaReport.model_validate(raw)
 
     async def _stage_geo_qa(
@@ -1069,6 +1175,7 @@ class ProductionPipeline:
 
         repairs = 0
         last_feedback: str | None = None
+        attempted_signatures: set[tuple[str, str | None, str]] = set()
         while not best_qa.passed and repairs < self.config.max_geo_qa_repairs:
             summary = await self.blender.call("get_scene_summary", {})
             action, vram_used = await self._request_repair_action(
@@ -1094,7 +1201,45 @@ class ProductionPipeline:
                 vram_peak_mb=vram_used,
             )
             if action.action_type == "finish":
-                break
+                repairs += 1
+                last_feedback = (
+                    "Blocking GeoQA violations remain; do NOT return finish yet. "
+                    "Call a Tier-1 repair op from the routing table instead of finish."
+                )
+                store.append_turn(
+                    ConversationTurn(
+                        stage="geo_qa",
+                        role="tool",
+                        model_tier=profile.name,
+                        model_id="finish",
+                        prompt_summary=(
+                            f"Rejected premature finish on repair {repairs}; violations remain"
+                        ),
+                        payload={"ok": False, "error": last_feedback},
+                    )
+                )
+                continue
+
+            sig = _action_signature(action)
+            if sig in attempted_signatures:
+                repairs += 1
+                op_label = action.op_name or action.action_type
+                last_feedback = (
+                    f"Do not repeat `{op_label}` with identical parameters; it already ran "
+                    "and did not pass GeoQA. Pick a different Tier-1 op from the routing table."
+                )
+                store.append_turn(
+                    ConversationTurn(
+                        stage="geo_qa",
+                        role="tool",
+                        model_tier=profile.name,
+                        model_id=op_label,
+                        prompt_summary=f"Skipped duplicate repair {repairs} ({op_label})",
+                        payload={"ok": False, "error": last_feedback},
+                    )
+                )
+                continue
+            attempted_signatures.add(sig)
 
             ok, err_msg = await self._apply_agent_action(
                 action,
@@ -1480,22 +1625,28 @@ class ProductionPipeline:
         backend: str,
         delight: bool,
         bare_first: bool,
+        octree_res: int = 256,
+        stylize_input: str = "none",
     ) -> Any:
+        kwargs: dict[str, Any] = {
+            "image_path": image_path,
+            "out_dir": out_dir,
+            "backend": backend,
+            "delight": delight,
+            "bare_first": bare_first,
+            "octree_res": octree_res,
+            "stylize_input": stylize_input,
+        }
         try:
-            return await self.img23d.generate(
-                image_path=image_path,
-                out_dir=out_dir,
-                backend=backend,
-                delight=delight,
-                bare_first=bare_first,
+            sig = inspect.signature(self.img23d.generate)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
-        except TypeError:
-            return await self.img23d.generate(
-                image_path=image_path,
-                out_dir=out_dir,
-                backend=backend,
-                delight=delight,
-            )
+            if not accepts_var_kw:
+                kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+        return await self.img23d.generate(**kwargs)
 
     def _log_llm_turn(
         self,
@@ -1719,13 +1870,20 @@ class ProductionPipeline:
             _MODELER_SYSTEM_PROMPT_FULL if allow_exec_bpy else _MODELER_SYSTEM_PROMPT_TIER1_ONLY
         )
         feedback_note = f"\nPrevious repair feedback: {last_feedback}" if last_feedback else ""
+        routing_table = (
+            "Violation -> Tier-1 Op routing:\n"
+            f"- triangle_count > budget -> tier1_op \"retopo_mesh\" {{\"mode\": \"decimate\", \"target_tris\": {spec.poly_budget_tris}}}\n"
+            f"- unapplied_transforms / dimensions / pivot -> tier1_op \"normalize_transform_pivot\" {{\"pivot_mode\": \"{spec.pivot_mode}\"}}\n"
+            "- flipped_normals / degenerate / duplicate_verts / non_manifold -> tier1_op \"cleanup_mesh\" {}\n"
+            "- missing_uv / uv_overlap / out_of_bounds_uv -> tier1_op \"unwrap_pack_uvs\" {}"
+        )
         user_text = (
             f"Asset: {spec.name} | Poly budget: {spec.poly_budget_tris} | Watertight: {spec.require_watertight}\n"
             f"GeoQA Repair Attempt {attempt} | Score: {qa.score:.1f}/100\n"
             f"Violations: {_compact_json(qa.violations)}\n"
             f"SceneSummary: {_compact_json(scene_summary)}{feedback_note}\n"
-            "Prefer Tier-1 typed ops (retopo_mesh, cleanup_mesh, unwrap_pack_uvs, normalize_transform_pivot) "
-            "over raw bpy.ops.mesh.* calls.\n"
+            f"{routing_table}\n"
+            "Prefer Tier-1 typed ops over raw bpy.ops.mesh.* calls.\n"
             "Emit ONE AgentAction JSON to fix the geometric QA violations without breaking topology."
         )
         return [

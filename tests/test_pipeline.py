@@ -225,6 +225,7 @@ class FakeImg23dRunner:
         remove_bg: bool = True,
         delight: bool = False,
         bare_first: bool = True,
+        stylize_input: str = "none",
         octree_res: int = 256,
         seed: int = 42,
         timeout_s: float = 600.0,
@@ -238,6 +239,8 @@ class FakeImg23dRunner:
             {
                 "backend": backend,
                 "bare_first": bare_first,
+                "octree_res": octree_res,
+                "stylize_input": stylize_input,
                 "out_dir": out_dir,
                 "mesh_path": mesh_path,
             }
@@ -270,6 +273,7 @@ class FakeBlenderSupervisor:
         self.scene_objects_override: list[dict[str, Any]] | None = None
         self.imported_mesh_names: list[str] | None = None
         self.bake_calls: list[dict[str, Any]] = []
+        self.albedo_color: tuple[int, int, int] = (128, 140, 155)
 
     async def start(self) -> None:
         self.started = True
@@ -299,7 +303,7 @@ class FakeBlenderSupervisor:
         self.bake_calls.append(dict(params))
         out_dir = Path(params["out_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
-        albedo = _write_dummy_png(out_dir / "albedo.png")
+        albedo = _write_dummy_png(out_dir / "albedo.png", color=self.albedo_color)
         normal = _write_dummy_png(out_dir / "normal.png")
         ao = _write_dummy_png(out_dir / "ao.png")
         return {
@@ -665,12 +669,98 @@ async def test_character_axis_swap_no_unrequested_rig_and_cube_exclusion(tmp_pat
     assert blender.bake_calls
     assert blender.bake_calls[0]["lowpoly_name"] == "ImportedHero"
     assert blender.bake_calls[0]["highpoly_name"] == "ImportedHero_highpoly"
+    assert blender.bake_calls[0]["roughness_base"] == pytest.approx(0.72)
+    assert blender.bake_calls[0]["metallic_base"] == pytest.approx(0.0)
+
+    mat_calls = [p for m, p in blender.calls if m == "build_pbr_material"]
+    assert mat_calls and mat_calls[0].get("material_preset") == "matte_fabric"
+    assert mat_calls[0].get("lock_agx") is True
 
     assert all(m != "auto_rig_humanoid" for m, _ in blender.calls)
     qa_calls = [p for m, p in blender.calls if m == "validate_qa"]
     export_calls = [p for m, p in blender.calls if m == "export_asset"]
     assert qa_calls and qa_calls[0]["check_rigging"] is False
+    assert qa_calls[0].get("check_primary_dim_only") is True
+    assert qa_calls[0].get("primary_dim_axis") == 2
     assert export_calls and export_calls[0]["include_armature"] is False
+
+
+@pytest.mark.asyncio
+async def test_auto_octree_384_stylize_hotspot_delight_and_low_tier_repair_discipline(
+    tmp_path: Path,
+) -> None:
+    cfg = _make_config(tmp_path)
+    cfg = cfg.model_copy(update={"max_geo_qa_repairs": 4})
+    lease_mgr = TrackingGpuLeaseManager()
+
+    spec = AssetSpec(
+        name="male_head_bust",
+        prompt="stylized male head bust",
+        asset_type="prop_organic",
+        pipeline_route="img23d",
+        poly_budget_tris=25000,
+        export_formats=["glb"],
+    )
+    premature_finish = AgentAction(thought="Looks good", action_type="finish")
+    cleanup_1 = AgentAction(thought="Clean mesh", action_type="tier1_op", op_name="cleanup_mesh")
+    duplicate_cleanup = AgentAction(thought="Clean mesh again", action_type="tier1_op", op_name="cleanup_mesh")
+    retopo_fix = AgentAction(
+        thought="Decimate to budget",
+        action_type="tier1_op",
+        op_name="retopo_mesh",
+        op_params={"mode": "decimate", "target_tris": 25000},
+    )
+
+    llm = FakeLlmClient(
+        lease_mgr,
+        responses=[spec, premature_finish, cleanup_1, duplicate_cleanup, retopo_fix],
+    )
+    blender = FakeBlenderSupervisor(
+        lease_mgr,
+        llm,
+        qa_sequence=[
+            _make_qa_report(score=65.0, passed=False, violations=["triangle_count=60000 > 25000"]),
+            _make_qa_report(score=65.0, passed=False, violations=["triangle_count=60000 > 25000"]),
+            _make_qa_report(score=96.0, passed=True),
+        ],
+    )
+    # Bright specular albedo (>0.92 luminance) must trigger delight_albedo_cpu even when delight=False.
+    blender.albedo_color = (248, 248, 248)
+    img23d = FakeImg23dRunner(lease_mgr, llm, tmp_path / "img_out")
+
+    pipeline = ProductionPipeline(
+        cfg,
+        llm_client=llm,  # type: ignore[arg-type]
+        blender=blender,  # type: ignore[arg-type]
+        img23d=img23d,  # type: ignore[arg-type]
+        gpu_lease=lease_mgr,
+    )
+
+    img_input = _write_dummy_png(tmp_path / "dev_head_ref.jpg")
+    manifest = await pipeline.run_img23d(
+        image_path=img_input,
+        prompt="stylized male head bust",
+        delight=False,
+        octree_res="auto",
+        stylize_input="clean_studio",
+        model_tier="low",
+        skip_vlm=True,
+        run_id="run_bust_01",
+    )
+
+    assert manifest.status == "completed"
+    assert img23d.calls[0]["octree_res"] == 384
+    assert img23d.calls[0]["stylize_input"] == "clean_studio"
+    assert any(m == "delight_albedo_cpu" for m, _ in blender.calls)
+    # Premature finish rejected, duplicate cleanup_mesh skipped -> cleanup_mesh ran ONLY once!
+    assert sum(1 for m, _ in blender.calls if m == "cleanup_mesh") == 2  # 1 in productionize + 1 in geo_qa
+    assert any(m == "retopo_mesh" and p.get("mode") == "decimate" for m, p in blender.calls)
+
+    # Routing table and feedback messages must be injected in geo_qa prompts.
+    geo_prompts = [msgs[-1]["content"] for msgs in llm.seen_messages[1:]]
+    assert "Violation -> Tier-1 Op routing:" in geo_prompts[0]
+    assert "do NOT return finish yet" in geo_prompts[1]
+    assert "Do not repeat `cleanup_mesh`" in geo_prompts[3]
 
 
 @pytest.mark.asyncio
