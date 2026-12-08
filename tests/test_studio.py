@@ -148,14 +148,16 @@ def test_setup_studio_and_prepare_input_sample_dry_run(tmp_path: Path, monkeypat
     ctx = setup_studio(
         preset="Fast Smoke (TripoSR + Somi Jev)",
         max_adversarial_loops=2,
+        paint_resolution=768,
         dry_run=True,
     )
     assert ctx.cfg["generator_3d"] == "triposr_fast"
     assert ctx.cfg["max_adversarial_loops"] == 2
+    assert ctx.cfg["paint_resolution"] == 768
     ctx.studio_root = tmp_path / "studio_runs"
     ctx.studio_root.mkdir(parents=True, exist_ok=True)
 
-    inp = prepare_input(ctx, input_mode="sample")
+    inp = prepare_input(ctx, input_mode="sample", input_size=1536)
     assert inp.raw_photo_path.is_file()
     assert inp.clean_ref_path.is_file()
     assert "wooden shipping crate" in inp.prompt

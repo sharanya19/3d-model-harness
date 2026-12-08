@@ -160,6 +160,7 @@ def setup_studio(
     max_adversarial_loops: int = 3,
     target_engine: str = "gltf_opengl",
     poly_budget: int = 15000,
+    paint_resolution: int = 768,
     trim_floor_reflection: bool = True,
     strict_ref_gate: bool = True,
     dry_run: bool | None = None,
@@ -184,6 +185,7 @@ def setup_studio(
         "max_adversarial_loops": int(max(1, min(3, max_adversarial_loops))),
         "target_engine": target_engine,
         "poly_budget": int(poly_budget),
+        "paint_resolution": int(paint_resolution) if int(paint_resolution) in (512, 768) else 768,
         "trim_floor_reflection": bool(trim_floor_reflection),
         "strict_ref_gate": bool(strict_ref_gate),
     }
@@ -366,6 +368,7 @@ def prepare_input(
     prompt: str = "",
     asset_type: str = "prop_organic",
     auto_prompt: bool = True,
+    input_size: int = 1024,
 ) -> StudioInput:
     """Resolve input image (upload | local_path | url | sample) and preview it."""
     run_id = datetime.now().strftime("run_%Y%m%d_%H%M%S")
@@ -399,11 +402,12 @@ def prepare_input(
 
     # Optional in-process rembg preview on Colab (on local Windows, worker.py handles rembg in img23d_venv)
     clean_ref = raw_path
+    cap_px = max(512, min(2048, int(input_size)))
     if ctx.in_colab and _has_module("rembg"):
         import rembg
 
         im = ImageOps.exif_transpose(Image.open(raw_path)).convert("RGB")
-        im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        im.thumbnail((cap_px, cap_px), Image.Resampling.LANCZOS)
         cutout = rembg.remove(im, session=rembg.new_session("u2net"))
         clean_ref = run_dir / "clean_ref_cutout.png"
         cutout.save(clean_ref)
@@ -523,6 +527,7 @@ def _ensure_colab_hunyuan_repo() -> Path:
         ("pytorch_lightning", "pytorch-lightning"),
         ("kornia", "kornia"),
         ("fast_simplification", "fast-simplification"),
+        ("spandrel", "spandrel"),
     ]
     missing = [pkg for mod, pkg in hy_deps if not _has_module(mod)]
     if missing:
@@ -727,6 +732,7 @@ def _generate_3d_colab_hunyuan21_pbr(
     *,
     poly_budget: int,
     blender_exe: Path,
+    paint_resolution: int = 768,
 ) -> Path:
     """Run Tencent Hunyuan3D-2.1 (3.3B DiT + Full PBR Albedo/Metallic/Roughness) on Colab L4/A100."""
     import gc
@@ -751,19 +757,16 @@ def _generate_3d_colab_hunyuan21_pbr(
         ("pytorch_lightning", "pytorch-lightning"),
         ("kornia", "kornia"),
         ("fast_simplification", "fast-simplification"),
+        ("spandrel", "spandrel"),
     ]
     missing = [pkg for mod, pkg in hy_deps if not _has_module(mod)]
     if missing:
         print(f"[Setup] Installing Hunyuan3D-2.1 deps: {', '.join(missing)}...")
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", *missing])
 
-    # basicsr fails to build from source on Python 3.13; install Python-3.13-safe fallback or shim
+    # basicsr fails to build from source on Python 3.13; use spandrel neural RealESRGAN (with Lanczos fallback)
     if not _has_module("realesrgan"):
-        r = _run_cmd([sys.executable, "-m", "pip", "install", "-q", "basicsr-fixed"], check=False)
-        if r.returncode == 0:
-            _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "realesrgan"], check=False)
-    if not _has_module("realesrgan"):
-        print("[Setup] Using built-in high-quality Lanczos upscaler shim (skipping legacy basicsr on Python 3.13).")
+        print("[Setup] Installing Python-3.13 RealESRGAN shim (spandrel neural 4x upscaler + Lanczos fallback).")
         import numpy as _np
 
         _rrdb_mod = types.ModuleType("basicsr.archs.rrdbnet_arch")
@@ -779,17 +782,48 @@ def _generate_3d_colab_hunyuan21_pbr(
 
         _re_mod = types.ModuleType("realesrgan")
 
-        class _LanczosESRGANer:
-            def __init__(self, scale: int = 4, *args: Any, **kwargs: Any) -> None:
+        class _SpandrelESRGANer:
+            def __init__(self, scale: int = 4, model_path: str = "", *args: Any, **kwargs: Any) -> None:
                 self.scale = int(scale)
+                self._net = None
+                self._device = "cuda" if torch.cuda.is_available() else "cpu"
+                if model_path and Path(model_path).is_file() and _has_module("spandrel"):
+                    try:
+                        import spandrel
+
+                        desc = spandrel.ModelLoader(device=self._device).load_from_file(model_path)
+                        net = desc.model.eval()
+                        if self._device == "cuda":
+                            net = net.half()
+                        self._net = net
+                    except Exception as exc:
+                        print(f"[RealESRGAN] spandrel load skipped ({exc}); using Lanczos.")
 
             def enhance(self, img: Any, outscale: int | None = None) -> tuple[Any, None]:
                 s = int(outscale or self.scale)
+                if self._net is not None:
+                    try:
+                        # RealESRGANer receives BGR uint8 (OpenCV) -> convert to RGB float [0,1]
+                        rgb = img[:, :, ::-1].copy() if img.ndim == 3 and img.shape[2] == 3 else img
+                        ten = torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0).float().div(255.0)
+                        ten = ten.to(self._device, dtype=torch.float16 if self._device == "cuda" else torch.float32)
+                        with torch.no_grad():
+                            out = self._net(ten).clamp(0.0, 1.0).float().cpu()
+                        out_rgb = (out.squeeze(0).permute(1, 2, 0).numpy() * 255.0).round().astype(_np.uint8)
+                        out_bgr = out_rgb[:, :, ::-1].copy()
+                        if s != self.scale:
+                            pil = Image.fromarray(out_bgr)
+                            out_bgr = _np.array(
+                                pil.resize((img.shape[1] * s, img.shape[0] * s), Image.Resampling.LANCZOS)
+                            )
+                        return out_bgr, None
+                    except Exception:
+                        pass
                 pil = Image.fromarray(img)
                 up = pil.resize((pil.width * s, pil.height * s), Image.Resampling.LANCZOS)
                 return _np.array(up), None
 
-        _re_mod.RealESRGANer = _LanczosESRGANer  # type: ignore[attr-defined]
+        _re_mod.RealESRGANer = _SpandrelESRGANer  # type: ignore[attr-defined]
         sys.modules["realesrgan"] = _re_mod
 
     cr_dir = hy21_dir / "hy3dpaint" / "custom_rasterizer"
@@ -913,7 +947,8 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_im
         gc.collect()
         torch.cuda.empty_cache()
 
-    print("  -> PBR TexGen (Hunyuan3D-2.1 Albedo + Metallic + Roughness)...")
+    paint_res = 768 if int(paint_resolution) >= 768 else 512
+    print(f"  -> PBR TexGen (Hunyuan3D-2.1 Albedo + Metallic + Roughness, res={paint_res}px)...")
     if hasattr(sys, "last_traceback"):
         sys.last_traceback = None
     gc.collect()
@@ -924,7 +959,7 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_im
     paint_pipe = None
     try:
         with _patched_hunyuan_paint_loaders(DiffusionPipeline, torch):
-            conf = Hunyuan3DPaintConfig(6, 512)
+            conf = Hunyuan3DPaintConfig(6, paint_res)
             conf.realesrgan_ckpt_path = str(esrgan_pth)
             conf.multiview_cfg_path = str(hy21_dir / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml")
             conf.custom_pipeline = str(hy21_dir / "hy3dpaint" / "hunyuanpaintpbr")
@@ -1147,6 +1182,7 @@ def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
                 raw_glb,
                 poly_budget=ctx.cfg["poly_budget"],
                 blender_exe=ctx.blender_exe,
+                paint_resolution=ctx.cfg.get("paint_resolution", 768),
             )
         elif "trellis" in gen_choice:
             print("[1/3] Generating 3D mesh on Colab GPU (Microsoft TRELLIS PBR)...")
