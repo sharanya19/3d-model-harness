@@ -677,7 +677,13 @@ def _generate_3d_colab_hunyuan(
     return out_glb
 
 
-def _generate_3d_colab_hunyuan21_pbr(clean_ref: Path, out_glb: Path, *, poly_budget: int) -> Path:
+def _generate_3d_colab_hunyuan21_pbr(
+    clean_ref: Path,
+    out_glb: Path,
+    *,
+    poly_budget: int,
+    blender_exe: Path,
+) -> Path:
     """Run Tencent Hunyuan3D-2.1 (3.3B DiT + Full PBR Albedo/Metallic/Roughness) on Colab L4/A100."""
     import gc
     import torch
@@ -761,10 +767,34 @@ def _generate_3d_colab_hunyuan21_pbr(clean_ref: Path, out_glb: Path, *, poly_bud
             esrgan_pth,
         )
 
-    for sub in (hy21_dir / "hy3dshape", hy21_dir / "hy3dpaint", hy21_dir):
+    for sub in (hy21_dir / "hy3dshape", hy21_dir / "hy3dpaint", dr_dir, hy21_dir):
         if str(sub) not in sys.path:
             sys.path.insert(0, str(sub))
     importlib.invalidate_caches()
+
+    # PyPI `bpy` has no Python 3.13 wheel; shim `DifferentiableRenderer.mesh_utils.convert_obj_to_glb`
+    # using our already-installed headless Blender 4.3.2 binary so PBR .obj+.mtl exports cleanly to .glb.
+    if importlib.util.find_spec("bpy") is None:
+        _dr_pkg = sys.modules.setdefault("DifferentiableRenderer", types.ModuleType("DifferentiableRenderer"))
+        _dr_pkg.__path__ = [str(dr_dir)]  # type: ignore[attr-defined]
+        _mu = types.ModuleType("DifferentiableRenderer.mesh_utils")
+
+        def _convert_obj_to_glb(obj_path: str, glb_path: str, *args: Any, **kwargs: Any) -> str:
+            conv_py = Path(glb_path).parent / "_hy21_obj2glb.py"
+            conv_py.write_text(
+                f"""
+import bpy
+bpy.ops.wm.read_factory_settings(use_empty=True)
+bpy.ops.wm.obj_import(filepath=r"{obj_path}")
+bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_image_format="AUTO")
+""",
+                encoding="utf-8",
+            )
+            _run_cmd([str(blender_exe), "--background", "--factory-startup", "--python", str(conv_py)])
+            return str(glb_path)
+
+        _mu.convert_obj_to_glb = _convert_obj_to_glb  # type: ignore[attr-defined]
+        sys.modules["DifferentiableRenderer.mesh_utils"] = _mu
 
     try:
         from torchvision_fix import apply_fix
@@ -1021,7 +1051,12 @@ def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
             _generate_3d_colab_triposr(clean_ref, raw_glb)
         elif "hunyuan2_1" in gen_choice:
             print("[1/3] Generating 3D mesh on Colab GPU (Hunyuan3D-2.1 Full PBR)...")
-            _generate_3d_colab_hunyuan21_pbr(clean_ref, raw_glb, poly_budget=ctx.cfg["poly_budget"])
+            _generate_3d_colab_hunyuan21_pbr(
+                clean_ref,
+                raw_glb,
+                poly_budget=ctx.cfg["poly_budget"],
+                blender_exe=ctx.blender_exe,
+            )
         elif "trellis" in gen_choice:
             print("[1/3] Generating 3D mesh on Colab GPU (Microsoft TRELLIS PBR)...")
             _generate_3d_colab_trellis(clean_ref, raw_glb, poly_budget=ctx.cfg["poly_budget"])
