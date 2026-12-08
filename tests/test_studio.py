@@ -8,6 +8,7 @@ from pathlib import Path
 from harness.studio import (
     PRESETS,
     _has_module,
+    _patched_hunyuan_paint_loaders,
     _remap_dinov2_state_dict,
     _remap_triposr_vit_state_dict,
     _run_async,
@@ -15,6 +16,41 @@ from harness.studio import (
     prepare_input,
     setup_studio,
 )
+
+
+def test_patched_hunyuan_paint_loaders_injects_trust_remote_code_and_restores() -> None:
+    calls: list[dict] = []
+
+    class _FakeDiffusers:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            calls.append(dict(kwargs))
+            return "ok"
+
+    class _FakeTorch:
+        @staticmethod
+        def load(f, *args, **kwargs):
+            return ("orig", f)
+
+    with _patched_hunyuan_paint_loaders(_FakeDiffusers, _FakeTorch):
+        assert _FakeDiffusers.from_pretrained("m", custom_pipeline="p") == "ok"
+        assert _FakeDiffusers.from_pretrained("m") == "ok"
+
+    assert calls[0].get("trust_remote_code") is True
+    assert "trust_remote_code" not in calls[1]
+    # Verify restoration after exiting context manager
+    _FakeDiffusers.from_pretrained("m", custom_pipeline="p")
+    assert "trust_remote_code" not in calls[2]
+
+
+def test_studio_colab_invariants_static_audit() -> None:
+    studio_src = (Path(__file__).resolve().parents[1] / "src" / "harness" / "studio.py").read_text(encoding="utf-8")
+    # Every importlib.util.find_spec must live only inside _has_module
+    assert studio_src.count("importlib.util.find_spec(") == 1
+    # Both Hunyuan3D-2.0 and Hunyuan3D-2.1 paint paths must use _patched_hunyuan_paint_loaders
+    assert studio_src.count("with _patched_hunyuan_paint_loaders(") == 2
+    # No bare asyncio.run calls inside studio functions except inside _run_async / ThreadPoolExecutor
+    assert studio_src.count("asyncio.run(") <= 2
 
 
 def test_dry_run_preflight_catches_shim_reentry_and_preset_bugs() -> None:

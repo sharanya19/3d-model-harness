@@ -19,6 +19,7 @@ import sys
 import time
 import types
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -572,6 +573,41 @@ def _remap_dinov2_state_dict(state_dict: dict[str, Any], expected_keys: set[str]
     return remapped
 
 
+@contextmanager
+def _patched_hunyuan_paint_loaders(diffusion_pipeline_cls: Any, torch_mod: Any) -> Any:
+    """Temporarily inject trust_remote_code=True for custom_pipeline and .bin->.safetensors fallback."""
+    _orig_fp = diffusion_pipeline_cls.from_pretrained.__func__
+
+    @classmethod
+    def _trusted_fp(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        if "custom_pipeline" in kwargs:
+            kwargs.setdefault("trust_remote_code", True)
+        return _orig_fp(cls, *args, **kwargs)
+
+    _orig_tload = torch_mod.load
+
+    def _st_load(f: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            isinstance(f, (str, os.PathLike))
+            and str(f).endswith("diffusion_pytorch_model.bin")
+            and not os.path.exists(f)
+        ):
+            st = str(f)[:-4] + ".safetensors"
+            if os.path.exists(st):
+                from safetensors.torch import load_file
+
+                return load_file(st, device="cpu")
+        return _orig_tload(f, *args, **kwargs)
+
+    diffusion_pipeline_cls.from_pretrained = _trusted_fp
+    torch_mod.load = _st_load
+    try:
+        yield
+    finally:
+        diffusion_pipeline_cls.from_pretrained = classmethod(_orig_fp)
+        torch_mod.load = _orig_tload
+
+
 def _generate_3d_colab_hunyuan(
     clean_ref: Path,
     out_glb: Path,
@@ -650,34 +686,10 @@ def _generate_3d_colab_hunyuan(
     torch.cuda.empty_cache()
 
     # Patch diffusers trust_remote_code + safetensors fallback for Hunyuan3D-Paint
-    _orig_fp = DiffusionPipeline.from_pretrained.__func__
-
-    @classmethod
-    def _trusted_fp(cls: Any, *args: Any, **kwargs: Any) -> Any:
-        if "custom_pipeline" in kwargs:
-            kwargs.setdefault("trust_remote_code", True)
-        return _orig_fp(cls, *args, **kwargs)
-
-    _orig_tload = torch.load
-
-    def _st_load(f: Any, *args: Any, **kwargs: Any) -> Any:
-        if isinstance(f, (str, os.PathLike)) and str(f).endswith("diffusion_pytorch_model.bin") and not os.path.exists(f):
-            st = str(f)[:-4] + ".safetensors"
-            if os.path.exists(st):
-                from safetensors.torch import load_file
-
-                return load_file(st, device="cpu")
-        return _orig_tload(f, *args, **kwargs)
-
-    DiffusionPipeline.from_pretrained = _trusted_fp
-    torch.load = _st_load
-    try:
+    with _patched_hunyuan_paint_loaders(DiffusionPipeline, torch):
         print("  -> TexGen: tencent/Hunyuan3D-2 (hunyuan3d-paint-v2-0, 360deg PBR paint)...")
         paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
         textured = paint_pipe(mesh, image=rgba_img)
-    finally:
-        DiffusionPipeline.from_pretrained = classmethod(_orig_fp)
-        torch.load = _orig_tload
 
     out_glb.parent.mkdir(parents=True, exist_ok=True)
     textured.export(out_glb)
@@ -813,6 +825,7 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_im
     except Exception:
         pass
 
+    from diffusers import DiffusionPipeline
     from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
     from textureGenPipeline import Hunyuan3DPaintConfig, Hunyuan3DPaintPipeline
 
@@ -843,17 +856,18 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_im
     prev_cwd = os.getcwd()
     os.chdir(hy21_dir)
     try:
-        conf = Hunyuan3DPaintConfig(6, 512)
-        conf.realesrgan_ckpt_path = str(esrgan_pth)
-        conf.multiview_cfg_path = str(hy21_dir / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml")
-        conf.custom_pipeline = str(hy21_dir / "hy3dpaint" / "hunyuanpaintpbr")
-        paint_pipe = Hunyuan3DPaintPipeline(conf)
-        out_glb.parent.mkdir(parents=True, exist_ok=True)
-        paint_pipe(
-            mesh_path=str(untextured_glb),
-            image_path=str(clean_ref),
-            output_mesh_path=str(out_glb),
-        )
+        with _patched_hunyuan_paint_loaders(DiffusionPipeline, torch):
+            conf = Hunyuan3DPaintConfig(6, 512)
+            conf.realesrgan_ckpt_path = str(esrgan_pth)
+            conf.multiview_cfg_path = str(hy21_dir / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml")
+            conf.custom_pipeline = str(hy21_dir / "hy3dpaint" / "hunyuanpaintpbr")
+            paint_pipe = Hunyuan3DPaintPipeline(conf)
+            out_glb.parent.mkdir(parents=True, exist_ok=True)
+            paint_pipe(
+                mesh_path=str(untextured_glb),
+                image_path=str(clean_ref),
+                output_mesh_path=str(out_glb),
+            )
     finally:
         os.chdir(prev_cwd)
 
