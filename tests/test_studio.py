@@ -7,12 +7,23 @@ from pathlib import Path
 
 from harness.studio import (
     PRESETS,
+    _has_module,
     _remap_dinov2_state_dict,
     _remap_triposr_vit_state_dict,
     _run_async,
+    dry_run_preflight,
     prepare_input,
     setup_studio,
 )
+
+
+def test_dry_run_preflight_catches_shim_reentry_and_preset_bugs() -> None:
+    report = dry_run_preflight()
+    assert report["presets_ok"] == 4
+    assert report["shim_idempotency_ok"] is True
+    assert report["async_in_loop_ok"] is True
+    assert _has_module("json") is True
+    assert _has_module("__nonexistent_studio_pkg__") is False
 
 
 def test_remap_dinov2_state_dict_for_transformers_v5() -> None:

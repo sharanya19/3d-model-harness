@@ -112,6 +112,16 @@ def _run_cmd(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> 
     return subprocess.run([str(c) for c in cmd], cwd=str(cwd) if cwd else None, check=check, text=True)
 
 
+def _has_module(name: str) -> bool:
+    """Safe module existence check that handles in-memory shims whose __spec__ is None."""
+    if name in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
 def _run_async(coro: Any) -> Any:
     """Run an async coroutine safely whether or not a Jupyter/Colab event loop is already running."""
     try:
@@ -134,7 +144,7 @@ def _ensure_colab_packages() -> None:
         ("rembg", "rembg"),
         ("onnxruntime", "onnxruntime"),
     ]
-    missing = [pkg for mod, pkg in needed if importlib.util.find_spec(mod) is None]
+    missing = [pkg for mod, pkg in needed if not _has_module(mod)]
     if missing:
         print(f"[Setup] Installing missing Colab packages: {', '.join(missing)}...")
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", *missing])
@@ -388,7 +398,7 @@ def prepare_input(
 
     # Optional in-process rembg preview on Colab (on local Windows, worker.py handles rembg in img23d_venv)
     clean_ref = raw_path
-    if ctx.in_colab and importlib.util.find_spec("rembg") is not None:
+    if ctx.in_colab and _has_module("rembg"):
         import rembg
 
         im = ImageOps.exif_transpose(Image.open(raw_path)).convert("RGB")
@@ -510,7 +520,7 @@ def _ensure_colab_hunyuan_repo() -> Path:
         ("pybind11", "pybind11"),
         ("ninja", "ninja"),
     ]
-    missing = [pkg for mod, pkg in hy_deps if importlib.util.find_spec(mod) is None]
+    missing = [pkg for mod, pkg in hy_deps if not _has_module(mod)]
     if missing:
         print(f"[Setup] Installing Hunyuan3D-2 deps: {', '.join(missing)}...")
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", *missing])
@@ -518,7 +528,7 @@ def _ensure_colab_hunyuan_repo() -> Path:
     if str(hy_dir) not in sys.path:
         sys.path.insert(0, str(hy_dir))
 
-    if importlib.util.find_spec("custom_rasterizer") is None:
+    if not _has_module("custom_rasterizer"):
         cr_dir = hy_dir / "hy3dgen" / "texgen" / "custom_rasterizer"
         print("[Setup] Building Hunyuan3D-2 custom_rasterizer (1-time ~45s)...")
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", str(cr_dir)])
@@ -705,17 +715,17 @@ def _generate_3d_colab_hunyuan21_pbr(
         ("pybind11", "pybind11"),
         ("ninja", "ninja"),
     ]
-    missing = [pkg for mod, pkg in hy_deps if importlib.util.find_spec(mod) is None]
+    missing = [pkg for mod, pkg in hy_deps if not _has_module(mod)]
     if missing:
         print(f"[Setup] Installing Hunyuan3D-2.1 deps: {', '.join(missing)}...")
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", *missing])
 
     # basicsr fails to build from source on Python 3.13; install Python-3.13-safe fallback or shim
-    if importlib.util.find_spec("realesrgan") is None:
+    if not _has_module("realesrgan"):
         r = _run_cmd([sys.executable, "-m", "pip", "install", "-q", "basicsr-fixed"], check=False)
         if r.returncode == 0:
             _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "realesrgan"], check=False)
-    if importlib.util.find_spec("realesrgan") is None:
+    if not _has_module("realesrgan"):
         print("[Setup] Using built-in high-quality Lanczos upscaler shim (skipping legacy basicsr on Python 3.13).")
         import numpy as _np
 
@@ -746,7 +756,7 @@ def _generate_3d_colab_hunyuan21_pbr(
         sys.modules["realesrgan"] = _re_mod
 
     cr_dir = hy21_dir / "hy3dpaint" / "custom_rasterizer"
-    if importlib.util.find_spec("custom_rasterizer") is None and cr_dir.is_dir():
+    if not _has_module("custom_rasterizer") and cr_dir.is_dir():
         print("[Setup] Building Hunyuan3D-2.1 custom_rasterizer (1-time ~45s)...")
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", str(cr_dir)])
 
@@ -774,7 +784,7 @@ def _generate_3d_colab_hunyuan21_pbr(
 
     # PyPI `bpy` has no Python 3.13 wheel; shim `DifferentiableRenderer.mesh_utils.convert_obj_to_glb`
     # using our already-installed headless Blender 4.3.2 binary so PBR .obj+.mtl exports cleanly to .glb.
-    if importlib.util.find_spec("bpy") is None:
+    if not _has_module("bpy"):
         _dr_pkg = sys.modules.setdefault("DifferentiableRenderer", types.ModuleType("DifferentiableRenderer"))
         _dr_pkg.__path__ = [str(dr_dir)]  # type: ignore[attr-defined]
         _mu = types.ModuleType("DifferentiableRenderer.mesh_utils")
@@ -1171,6 +1181,49 @@ def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
         summary=critique.summary,
         defects=[d.model_dump() for d in critique.defects],
     )
+
+
+def dry_run_preflight(ctx: StudioContext | None = None) -> dict[str, Any]:
+    """Run an end-to-end idempotent dry-run preflight across presets, shims, and async/input paths.
+
+    Designed to catch Colab/Jupyter session bugs (e.g. re-running after shim injection,
+    missing module specs, running event loops, or bad preset wiring) before burning GPU time.
+    """
+    checks: dict[str, Any] = {}
+    test_ctx = ctx or setup_studio(preset="Fast Smoke (TripoSR + Somi Jev)", dry_run=True)
+
+    # 1. Verify all presets resolve cleanly
+    for pname in PRESETS:
+        c = setup_studio(preset=pname, dry_run=True)
+        assert c.cfg["generator_3d"] and c.cfg["adversarial_reviewer"]
+    checks["presets_ok"] = len(PRESETS)
+
+    # 2. Verify _has_module is idempotent even when a shim with __spec__=None is in sys.modules
+    dummy_name = "_studio_preflight_dummy_shim"
+    sys.modules[dummy_name] = types.ModuleType(dummy_name)
+    try:
+        assert _has_module(dummy_name) is True
+        assert _has_module(dummy_name) is True  # second call must not raise ValueError
+    finally:
+        sys.modules.pop(dummy_name, None)
+    checks["shim_idempotency_ok"] = True
+
+    # 3. Verify _run_async works inside an already-running event loop (Jupyter/Colab)
+    async def _inner() -> int:
+        await asyncio.sleep(0)
+        return 42
+
+    async def _outer() -> int:
+        return _run_async(_inner())
+
+    assert asyncio.run(_outer()) == 42
+    checks["async_in_loop_ok"] = True
+
+    # 4. Verify environment binaries / weights
+    checks["blender_found"] = test_ctx.blender_exe.is_file()
+    checks["d1_omni_weights_found"] = (test_ctx.weights_dir / "somi_d1_omni_v2_lora_and_head.pt").is_file()
+    checks["in_colab"] = test_ctx.in_colab
+    return checks
 
 
 def download_results(
