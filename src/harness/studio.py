@@ -520,6 +520,8 @@ def _ensure_colab_hunyuan_repo() -> Path:
         ("skimage", "scikit-image"),
         ("pybind11", "pybind11"),
         ("ninja", "ninja"),
+        ("pytorch_lightning", "pytorch-lightning"),
+        ("kornia", "kornia"),
     ]
     missing = [pkg for mod, pkg in hy_deps if not _has_module(mod)]
     if missing:
@@ -726,6 +728,8 @@ def _generate_3d_colab_hunyuan21_pbr(
         ("skimage", "scikit-image"),
         ("pybind11", "pybind11"),
         ("ninja", "ninja"),
+        ("pytorch_lightning", "pytorch-lightning"),
+        ("kornia", "kornia"),
     ]
     missing = [pkg for mod, pkg in hy_deps if not _has_module(mod)]
     if missing:
@@ -773,7 +777,7 @@ def _generate_3d_colab_hunyuan21_pbr(
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", str(cr_dir)])
 
     dr_dir = hy21_dir / "hy3dpaint" / "DifferentiableRenderer"
-    if dr_dir.is_dir() and not list(dr_dir.glob("mesh_inpaint_processor*.so")):
+    if dr_dir.is_dir() and not list(dr_dir.glob("*mesh_inpaint*.so")):
         compile_sh = dr_dir / "compile_mesh_painter.sh"
         if compile_sh.is_file():
             print("[Setup] Building Hunyuan3D-2.1 mesh_inpaint_processor (1-time ~15s)...")
