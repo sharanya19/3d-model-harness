@@ -819,29 +819,36 @@ def _generate_3d_colab_hunyuan21_pbr(
             sys.path.insert(0, str(sub))
     importlib.invalidate_caches()
 
-    # PyPI `bpy` has no Python 3.13 wheel; shim `DifferentiableRenderer.mesh_utils.convert_obj_to_glb`
-    # using our already-installed headless Blender 4.3.2 binary so PBR .obj+.mtl exports cleanly to .glb.
+    # PyPI `bpy` has no Python 3.13 wheel, but `mesh_utils.py` only uses `bpy` inside `convert_obj_to_glb`.
+    # Provide a dummy `bpy` so the real `mesh_utils.py` (`load_mesh`, `save_mesh`, etc.) imports natively,
+    # then replace only `convert_obj_to_glb` with our installed headless Blender 4.3.2 binary.
     if not _has_module("bpy"):
-        _dr_pkg = sys.modules.setdefault("DifferentiableRenderer", types.ModuleType("DifferentiableRenderer"))
-        _dr_pkg.__path__ = [str(dr_dir)]  # type: ignore[attr-defined]
-        _mu = types.ModuleType("DifferentiableRenderer.mesh_utils")
+        sys.modules["bpy"] = types.ModuleType("bpy")
 
-        def _convert_obj_to_glb(obj_path: str, glb_path: str, *args: Any, **kwargs: Any) -> str:
-            conv_py = Path(glb_path).parent / "_hy21_obj2glb.py"
-            conv_py.write_text(
-                f"""
+    # Drop any old stub so the real DifferentiableRenderer.mesh_utils loads
+    _existing_mu = sys.modules.get("DifferentiableRenderer.mesh_utils")
+    if _existing_mu is not None and not hasattr(_existing_mu, "load_mesh"):
+        sys.modules.pop("DifferentiableRenderer.mesh_utils", None)
+        sys.modules.pop("DifferentiableRenderer.MeshRender", None)
+        sys.modules.pop("textureGenPipeline", None)
+
+    import DifferentiableRenderer.mesh_utils as _hy21_mesh_utils
+
+    def _convert_obj_to_glb(obj_path: str, glb_path: str, *args: Any, **kwargs: Any) -> str:
+        conv_py = Path(glb_path).parent / "_hy21_obj2glb.py"
+        conv_py.write_text(
+            f"""
 import bpy
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.wm.obj_import(filepath=r"{obj_path}")
 bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_image_format="AUTO")
 """,
-                encoding="utf-8",
-            )
-            _run_cmd([str(blender_exe), "--background", "--factory-startup", "--python", str(conv_py)])
-            return str(glb_path)
+            encoding="utf-8",
+        )
+        _run_cmd([str(blender_exe), "--background", "--factory-startup", "--python", str(conv_py)])
+        return str(glb_path)
 
-        _mu.convert_obj_to_glb = _convert_obj_to_glb  # type: ignore[attr-defined]
-        sys.modules["DifferentiableRenderer.mesh_utils"] = _mu
+    _hy21_mesh_utils.convert_obj_to_glb = _convert_obj_to_glb  # type: ignore[attr-defined]
 
     try:
         from torchvision_fix import apply_fix
