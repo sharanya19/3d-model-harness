@@ -37,7 +37,7 @@ PRESETS: dict[str, dict[str, str]] = {
         "generator_3d": "hunyuan2mini_paint (Isolated 2-Step)",
     },
     "High-VRAM Colab (Hunyuan3D-2.0 Full + Paint + Somi Jev)": {
-        "main_llm": "Qwen2.5-Coder-7B-Instruct-Q4_K_S",
+        "main_llm": "Qwen2.5-14B-Instruct-AWQ (Colab L4/A100)",
         "adversarial_reviewer": "somi-d1-omni-600M-v2 (Recommended)",
         "generator_3d": "hunyuan2_full_paint (L4/A100)",
     },
