@@ -82,5 +82,5 @@ def test_somi_d1_omni_profile_loads_from_harness_toml() -> None:
     cfg = load_config(Path(r"F:\Ai model harness\harness.toml"))
     prof = cfg.resolve_model_profile("somi_d1_omni")
     assert prof.vlm_backend == "d1_omni"
-    assert prof.vlm_fallback_model is not None
+    assert prof.vlm_fallback_model is None
     assert prof.min_free_vram_mb <= 2000

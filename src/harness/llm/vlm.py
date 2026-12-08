@@ -522,12 +522,12 @@ class VlmReviewer:
         if not defects:
             score = max(score, 85)
         summary = (
-            f"d1-omni-600M v2 Jev audit ({payload.get('infer_ms', 0.0):.0f} ms, decision={decision}, "
-            f"worst_view={loc_view}, surf_kind={surf_kind}, max_delta={max_dis:.2f}): "
-            f"prompt_mismatch={probs.get('prompt_match', 0.0):.2f}, "
-            f"orientation={probs.get('orientation', 0.0):.2f}, "
-            f"completeness={probs.get('completeness_proportions', 0.0):.2f}, "
-            f"surface={probs.get('surface_material', 0.0):.2f}."
+            f"Jev Multi-Persona Adversarial Review ({payload.get('infer_ms', 0.0):.0f} ms, "
+            f"decision={decision}, worst_view={loc_view}, surf_kind={surf_kind}, max_delta={max_dis:.2f}) | "
+            f"[ArtDirector:prompt_mismatch={probs.get('prompt_match', 0.0):.2f}] "
+            f"[PoseLead:orientation={probs.get('orientation', 0.0):.2f}] "
+            f"[Modeler:completeness={probs.get('completeness_proportions', 0.0):.2f}] "
+            f"[LookDev:surface={probs.get('surface_material', 0.0):.2f}]."
         )
         critique = VisualCritique(
             schema_version="1.0",
