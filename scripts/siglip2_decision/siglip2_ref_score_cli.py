@@ -14,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 os.environ.setdefault("HF_HOME", r"F:\tmp\hf_cache")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 import numpy as np
 from PIL import Image
@@ -64,12 +63,20 @@ def main() -> None:
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.float16 if device.type == "cuda" else torch.float32
-    model = AutoModel.from_pretrained(
-        args.model_id,
-        trust_remote_code=True,
-        dtype=dtype,
-        local_files_only=True,
-    )
+    try:
+        model = AutoModel.from_pretrained(
+            args.model_id,
+            trust_remote_code=True,
+            dtype=dtype,
+            local_files_only=True,
+        )
+    except OSError:
+        model = AutoModel.from_pretrained(
+            args.model_id,
+            trust_remote_code=True,
+            dtype=dtype,
+            local_files_only=False,
+        )
     # Only move the 94M vision tower to GPU (~190 MB VRAM)
     model.vision.tower.to(device).eval()
     pkg = model.__class__.__module__.rsplit(".", 1)[0]

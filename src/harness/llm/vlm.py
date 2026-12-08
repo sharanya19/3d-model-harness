@@ -408,8 +408,14 @@ class VlmReviewer:
             cmd,
             capture_output=True,
             text=True,
-            check=True,
+            check=False,
         )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"d1-omni CLI failed (exit={proc.returncode}).\n"
+                f"STDERR:\n{proc.stderr[-2000:]}\n"
+                f"STDOUT:\n{proc.stdout[-500:]}"
+            )
         json_line = next(
             (line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip().startswith("{")),
             "",

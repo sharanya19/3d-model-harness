@@ -24,7 +24,6 @@ from typing import Any
 
 # Must be set before importing transformers / huggingface_hub
 os.environ.setdefault("HF_HOME", r"F:\tmp\hf_cache")
-os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 from PIL import Image
 from peft import LoraConfig, inject_adapter_in_model
@@ -81,12 +80,21 @@ def load_finetuned_d1_omni(weights_dir: Path, device: torch.device) -> Any:
     calib_path = weights_dir / "calibration.json"
     calib = json.loads(calib_path.read_text(encoding="utf-8")) if calib_path.is_file() else {}
 
-    model = AutoModel.from_pretrained(
-        calib.get("base_model", base.MODEL_ID),
-        trust_remote_code=True,
-        dtype=torch.float16,
-        local_files_only=True,
-    ).to(device)
+    base_model_id = calib.get("base_model", base.MODEL_ID)
+    try:
+        model = AutoModel.from_pretrained(
+            base_model_id,
+            trust_remote_code=True,
+            dtype=torch.float16,
+            local_files_only=True,
+        ).to(device)
+    except OSError:
+        model = AutoModel.from_pretrained(
+            base_model_id,
+            trust_remote_code=True,
+            dtype=torch.float16,
+            local_files_only=False,
+        ).to(device)
 
     ckpt_candidates = [
         weights_dir / "somi_d1_omni_v2_lora_and_head.pt",
