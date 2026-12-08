@@ -5,7 +5,36 @@ import json
 import ast
 from pathlib import Path
 
-from harness.studio import PRESETS, _run_async, prepare_input, setup_studio
+from harness.studio import PRESETS, _remap_triposr_vit_state_dict, _run_async, prepare_input, setup_studio
+
+
+def test_remap_triposr_vit_state_dict_for_transformers_v5() -> None:
+    v4_ckpt = {
+        "image_tokenizer.model.encoder.layer.0.attention.attention.query.weight": 1,
+        "image_tokenizer.model.encoder.layer.0.attention.attention.key.bias": 2,
+        "image_tokenizer.model.encoder.layer.0.attention.attention.value.weight": 3,
+        "image_tokenizer.model.encoder.layer.0.attention.output.dense.weight": 4,
+        "image_tokenizer.model.encoder.layer.0.intermediate.dense.weight": 5,
+        "image_tokenizer.model.encoder.layer.0.output.dense.bias": 6,
+        "image_tokenizer.model.encoder.layer.0.layernorm_before.weight": 7,
+        "image_tokenizer.model.encoder.layer.0.layernorm_after.bias": 8,
+        "other.weight": 9,
+    }
+    v5_expected = {
+        "image_tokenizer.model.layers.0.attention.q_proj.weight",
+        "image_tokenizer.model.layers.0.attention.k_proj.bias",
+        "image_tokenizer.model.layers.0.attention.v_proj.weight",
+        "image_tokenizer.model.layers.0.attention.o_proj.weight",
+        "image_tokenizer.model.layers.0.mlp.fc1.weight",
+        "image_tokenizer.model.layers.0.mlp.fc2.bias",
+        "image_tokenizer.model.layers.0.layernorm_before.weight",
+        "image_tokenizer.model.layers.0.layernorm_after.bias",
+        "other.weight",
+    }
+    out = _remap_triposr_vit_state_dict(v4_ckpt, v5_expected)
+    assert set(out.keys()) == v5_expected
+    # Leave transformers-4.x untouched when layers.* is absent
+    assert _remap_triposr_vit_state_dict(v4_ckpt, set(v4_ckpt.keys())) == v4_ckpt
 
 
 def test_presets_cover_minimal_three_model_setup() -> None:

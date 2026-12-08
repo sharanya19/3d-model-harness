@@ -329,6 +329,25 @@ def prepare_input(
     )
 
 
+def _remap_triposr_vit_state_dict(state_dict: dict[str, Any], expected_keys: set[str]) -> dict[str, Any]:
+    """Remap transformers-4.x ViT/DINO encoder keys in TripoSR model.ckpt to transformers-5.x keys."""
+    if not any(k.startswith("image_tokenizer.model.layers.") for k in expected_keys):
+        return state_dict
+    remapped: dict[str, Any] = {}
+    for k, v in state_dict.items():
+        nk = k
+        if nk.startswith("image_tokenizer.model.encoder.layer."):
+            nk = nk.replace("image_tokenizer.model.encoder.layer.", "image_tokenizer.model.layers.", 1)
+            nk = nk.replace(".attention.attention.query.", ".attention.q_proj.")
+            nk = nk.replace(".attention.attention.key.", ".attention.k_proj.")
+            nk = nk.replace(".attention.attention.value.", ".attention.v_proj.")
+            nk = nk.replace(".attention.output.dense.", ".attention.o_proj.")
+            nk = nk.replace(".intermediate.dense.", ".mlp.fc1.")
+            nk = nk.replace(".output.dense.", ".mlp.fc2.")
+        remapped[nk] = v
+    return remapped
+
+
 def _generate_3d_colab_triposr(clean_ref: Path, out_glb: Path) -> Path:
     import numpy as np
     import torch
@@ -360,7 +379,17 @@ def _generate_3d_colab_triposr(clean_ref: Path, out_glb: Path) -> Path:
     fg_rgb = fg_np[:, :, :3] * fg_np[:, :, 3:4] + (1.0 - fg_np[:, :, 3:4]) * 0.5
     proc_img = Image.fromarray((fg_rgb * 255.0).astype(np.uint8))
 
-    tsr = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
+    _orig_load = TSR.load_state_dict
+
+    def _compat_load(self: Any, state_dict: dict[str, Any], strict: bool = True, assign: bool = False) -> Any:
+        remapped = _remap_triposr_vit_state_dict(state_dict, set(self.state_dict().keys()))
+        return _orig_load(self, remapped, strict=strict, assign=assign)
+
+    TSR.load_state_dict = _compat_load  # type: ignore[method-assign]
+    try:
+        tsr = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
+    finally:
+        TSR.load_state_dict = _orig_load  # type: ignore[method-assign]
     tsr.renderer.set_chunk_size(8192)
     tsr.half().to("cuda")
     with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
