@@ -698,13 +698,46 @@ def _generate_3d_colab_hunyuan21_pbr(clean_ref: Path, out_glb: Path, *, poly_bud
         ("skimage", "scikit-image"),
         ("pybind11", "pybind11"),
         ("ninja", "ninja"),
-        ("realesrgan", "realesrgan"),
-        ("basicsr", "basicsr"),
     ]
     missing = [pkg for mod, pkg in hy_deps if importlib.util.find_spec(mod) is None]
     if missing:
         print(f"[Setup] Installing Hunyuan3D-2.1 deps: {', '.join(missing)}...")
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", *missing])
+
+    # basicsr fails to build from source on Python 3.13; install Python-3.13-safe fallback or shim
+    if importlib.util.find_spec("realesrgan") is None:
+        r = _run_cmd([sys.executable, "-m", "pip", "install", "-q", "basicsr-fixed"], check=False)
+        if r.returncode == 0:
+            _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "realesrgan"], check=False)
+    if importlib.util.find_spec("realesrgan") is None:
+        print("[Setup] Using built-in high-quality Lanczos upscaler shim (skipping legacy basicsr on Python 3.13).")
+        import numpy as _np
+
+        _rrdb_mod = types.ModuleType("basicsr.archs.rrdbnet_arch")
+
+        class _DummyRRDBNet:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                pass
+
+        _rrdb_mod.RRDBNet = _DummyRRDBNet  # type: ignore[attr-defined]
+        sys.modules.setdefault("basicsr", types.ModuleType("basicsr"))
+        sys.modules.setdefault("basicsr.archs", types.ModuleType("basicsr.archs"))
+        sys.modules["basicsr.archs.rrdbnet_arch"] = _rrdb_mod
+
+        _re_mod = types.ModuleType("realesrgan")
+
+        class _LanczosESRGANer:
+            def __init__(self, scale: int = 4, *args: Any, **kwargs: Any) -> None:
+                self.scale = int(scale)
+
+            def enhance(self, img: Any, outscale: int | None = None) -> tuple[Any, None]:
+                s = int(outscale or self.scale)
+                pil = Image.fromarray(img)
+                up = pil.resize((pil.width * s, pil.height * s), Image.Resampling.LANCZOS)
+                return _np.array(up), None
+
+        _re_mod.RealESRGANer = _LanczosESRGANer  # type: ignore[attr-defined]
+        sys.modules["realesrgan"] = _re_mod
 
     cr_dir = hy21_dir / "hy3dpaint" / "custom_rasterizer"
     if importlib.util.find_spec("custom_rasterizer") is None and cr_dir.is_dir():
