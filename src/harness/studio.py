@@ -881,8 +881,14 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_im
         torch.cuda.empty_cache()
 
     print("  -> PBR TexGen (Hunyuan3D-2.1 Albedo + Metallic + Roughness)...")
+    if hasattr(sys, "last_traceback"):
+        sys.last_traceback = None
+    gc.collect()
+    torch.cuda.empty_cache()
+
     prev_cwd = os.getcwd()
     os.chdir(hy21_dir)
+    paint_pipe = None
     try:
         with _patched_hunyuan_paint_loaders(DiffusionPipeline, torch):
             conf = Hunyuan3DPaintConfig(6, 512)
@@ -898,10 +904,10 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_im
             )
     finally:
         os.chdir(prev_cwd)
-
-    del paint_pipe
-    gc.collect()
-    torch.cuda.empty_cache()
+        if paint_pipe is not None:
+            del paint_pipe
+        gc.collect()
+        torch.cuda.empty_cache()
     return out_glb
 
 
