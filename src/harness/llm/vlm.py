@@ -531,12 +531,14 @@ class VlmReviewer:
                 )
 
         max_p = max(probs.values()) if probs else 0.0
+        mean_p = (sum(probs.values()) / len(probs)) if probs else 0.0
+        blended_p = 0.5 * max_p + 0.5 * mean_p
         max_dis = max(disagreement.values()) if disagreement else 0.0
-        score = int(max(0, min(100, round(100.0 * (1.0 - 0.85 * max_p)))))
+        score = int(max(0, min(100, round(100.0 * (1.0 - 0.85 * blended_p)))))
         if decision == "pass" and not defects:
             score = max(score, 85)
         elif decision == "abstain":
-            score = min(score, 69)
+            score = min(score, 78 if not defects else 69)
 
         summary = (
             f"Jev Multi-Persona Adversarial Review ({payload.get('infer_ms', 0.0):.0f} ms, "

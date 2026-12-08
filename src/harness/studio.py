@@ -789,8 +789,12 @@ def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
     )
 
     # 3. Presentable Visual Dashboard
-    badge_color = "#1b8a4b" if critique.passed else "#c0392b"
-    badge_text = "PASS" if critique.passed else "DEGRADED"
+    if critique.passed:
+        badge_color, badge_text = "#1b8a4b", "PASS"
+    elif decision == "abstain" and not critique.defects:
+        badge_color, badge_text = "#d48806", "REVIEW (0 DEFECTS)"
+    else:
+        badge_color, badge_text = "#c0392b", "DEGRADED"
     _display_html(
         f"<div style='padding:10px;border-left:5px solid {badge_color};background:#181a1f;color:#eee;'>"
         f"<b>Status:</b> <span style='color:{badge_color}'>{badge_text}</span> | "

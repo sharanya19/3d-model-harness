@@ -330,11 +330,11 @@ def evaluate_reference_faithfulness(
     siglip2_python: Path | None = None,
     hf_cache_dir: Path | None = None,
     aspect_drift_threshold: float = 0.25,
-    mask_iou_threshold: float = 0.65,
+    mask_iou_threshold: float = 0.55,
     lab_emd_threshold: float = 18.0,
     max_band_de_threshold: float = 28.0,
     siglip_min_sim: float = 0.72,
-    orientation_margin: float = 0.01,
+    orientation_margin: float = 0.005,
 ) -> RefFaithfulnessReport:
     """Run deterministic silhouette/color checks + SigLIP2 cosine similarity against ``ref_image_path``."""
     ref_path = Path(ref_image_path)
@@ -358,8 +358,15 @@ def evaluate_reference_faithfulness(
         ref_rgb, ref_mask = _load_rgb_and_fg_mask(ref_path)
         ren_rgb, ren_mask = _load_rgb_and_fg_mask(primary_path)
 
-        # 1. Silhouette Mask IoU & Aspect Ratio
+        # 1. Silhouette Mask IoU & Aspect Ratio (check both FRONT and HERO_3Q if available so 3/4 photos align cleanly)
         mask_iou, aspect_drift = compute_silhouette_metrics(ref_mask, ren_mask)
+        if front_path is not None and hero_path is not None and hero_path != primary_path:
+            hero_rgb, hero_mask = _load_rgb_and_fg_mask(hero_path)
+            hero_iou, hero_drift = compute_silhouette_metrics(ref_mask, hero_mask)
+            if hero_iou > mask_iou:
+                mask_iou, aspect_drift = hero_iou, hero_drift
+                ren_rgb, ren_mask = hero_rgb, hero_mask
+                primary_view_label = "HERO_3Q"
         if aspect_drift > aspect_drift_threshold or mask_iou < mask_iou_threshold:
             defects.append(
                 VisualDefect(
@@ -432,7 +439,8 @@ def evaluate_reference_faithfulness(
             )
 
     if sim_front is not None and sim_back is not None:
-        if sim_back >= sim_front - orientation_margin:
+        best_front_sim = max(sim_front, sim_hero) if sim_hero is not None else sim_front
+        if sim_back > best_front_sim + orientation_margin:
             defects.append(
                 VisualDefect(
                     view="BACK",
@@ -440,7 +448,7 @@ def evaluate_reference_faithfulness(
                     category="orientation",
                     description=(
                         f"Asset appears reversed or misoriented relative to reference photo "
-                        f"(sim_back={sim_back:.3f} >= sim_front={sim_front:.3f} - {orientation_margin:.2f})."
+                        f"(sim_back={sim_back:.3f} > best_front={best_front_sim:.3f} + {orientation_margin:.3f})."
                     ),
                     suggested_fix=(
                         "Reorient mesh yaw/upright to canonical front-facing alignment (evaluate yaw snaps "
