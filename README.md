@@ -67,6 +67,13 @@ Stage 6: Export & Manifest Finalization
 
 ## Quickstart
 
+### Option A — Interactive Colab / Studio Notebook (Recommended)
+
+Open the editable Google Drive Colab notebook (**3D Harness Studio**, with 1-click setup, presets + 3-model selectors, photo upload, and 3-loop Jev adversarial review):
+- **[Open `3d_harness_studio.ipynb` in Google Colab](https://colab.research.google.com/drive/1bJIAoiKOZxqnsl3qx2tSKbwxWW-yVXGm)**
+
+### Option B — Local CLI (`uv`)
+
 Activate or run with the project's `uv` environment in `F:\Ai model harness`:
 
 ```powershell
