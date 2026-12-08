@@ -1,0 +1,606 @@
+"""Turnkey Studio facade for running the 3D Asset Production Harness from Jupyter or Google Colab.
+
+Keeps notebooks ultra-minimal (~10-20 lines per cell) by encapsulating environment detection,
+model setup, input handling, 3D generation, Blender rendering, and Stage-5 Jev adversarial review
+inside the core harness package.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import importlib.util
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import time
+import types
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageOps
+
+from harness.config import HarnessConfig, load_config
+from harness.llm.vlm import VlmReviewer, stitch_contact_sheet
+from harness.schemas import AssetSpec
+
+PRESETS: dict[str, dict[str, str]] = {
+    "Balanced (Hunyuan3D-2mini + Paint + Somi Jev)": {
+        "main_llm": "gemma-4-E2B-it-Q4_K_M",
+        "adversarial_reviewer": "somi-d1-omni-600M-v2 (Recommended)",
+        "generator_3d": "hunyuan2mini_paint (Isolated 2-Step)",
+    },
+    "High-VRAM Colab (Hunyuan3D-2.0 Full + Paint + Somi Jev)": {
+        "main_llm": "Qwen2.5-Coder-7B-Instruct-Q4_K_S",
+        "adversarial_reviewer": "somi-d1-omni-600M-v2 (Recommended)",
+        "generator_3d": "hunyuan2_full_paint (L4/A100)",
+    },
+    "Fast Smoke (TripoSR + Somi Jev)": {
+        "main_llm": "None (Direct Img23D)",
+        "adversarial_reviewer": "somi-d1-omni-600M-v2 (Recommended)",
+        "generator_3d": "triposr_fast",
+    },
+}
+
+
+@dataclass
+class StudioContext:
+    in_colab: bool
+    is_windows: bool
+    repo_dir: Path
+    studio_root: Path
+    hf_cache_dir: Path
+    weights_dir: Path
+    blender_exe: Path
+    d1_omni_python: Path
+    harness_config: HarnessConfig
+    cfg: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class StudioInput:
+    run_dir: Path
+    raw_photo_path: Path
+    clean_ref_path: Path
+    prompt: str
+    asset_type: str
+
+
+@dataclass
+class StudioResult:
+    run_dir: Path
+    final_glb: Path
+    final_sheet: Path
+    audit_json: Path
+    passed: bool
+    decision: str
+    score: int
+    summary: str
+    defects: list[dict[str, Any]]
+
+
+def _display_safe(obj: Any) -> None:
+    try:
+        from IPython.display import display
+
+        display(obj)
+    except Exception:
+        pass
+
+
+def _display_html(html: str) -> None:
+    try:
+        from IPython.display import HTML, display
+
+        display(HTML(html))
+    except Exception:
+        pass
+
+
+def _run_cmd(cmd: list[str], *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(c) for c in cmd], cwd=str(cwd) if cwd else None, check=check, text=True)
+
+
+def _run_async(coro: Any) -> Any:
+    """Run an async coroutine safely whether or not a Jupyter/Colab event loop is already running."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _ensure_colab_packages() -> None:
+    """Install lightweight Python runtime deps missing on a fresh Colab GPU instance."""
+    needed = [
+        ("huggingface_hub", "huggingface_hub"),
+        ("safetensors", "safetensors"),
+        ("peft", "peft"),
+        ("accelerate", "accelerate"),
+        ("scipy", "scipy"),
+        ("trimesh", "trimesh"),
+        ("rembg", "rembg"),
+        ("onnxruntime", "onnxruntime"),
+    ]
+    missing = [pkg for mod, pkg in needed if importlib.util.find_spec(mod) is None]
+    if missing:
+        print(f"[Setup] Installing missing Colab packages: {', '.join(missing)}...")
+        _run_cmd([sys.executable, "-m", "pip", "install", "-q", *missing])
+
+
+def setup_studio(
+    *,
+    preset: str = "Balanced (Hunyuan3D-2mini + Paint + Somi Jev)",
+    main_llm: str = "gemma-4-E2B-it-Q4_K_M",
+    adversarial_reviewer: str = "somi-d1-omni-600M-v2 (Recommended)",
+    generator_3d: str = "hunyuan2mini_paint (Isolated 2-Step)",
+    max_adversarial_loops: int = 3,
+    target_engine: str = "gltf_opengl",
+    poly_budget: int = 15000,
+    trim_floor_reflection: bool = True,
+    strict_ref_gate: bool = True,
+    dry_run: bool | None = None,
+) -> StudioContext:
+    """1-click setup for both Google Colab (Linux) and Local Windows."""
+    if preset in PRESETS:
+        p = PRESETS[preset]
+        main_llm = p["main_llm"]
+        adversarial_reviewer = p["adversarial_reviewer"]
+        generator_3d = p["generator_3d"]
+
+    in_colab = ("google.colab" in sys.modules) or (Path("/content").is_dir() and platform.system().lower() != "windows")
+    is_windows = platform.system().lower() == "windows"
+    if dry_run is None:
+        dry_run = os.environ.get("STUDIO_DRY_RUN", "0").strip() == "1"
+
+    cfg = {
+        "preset": preset,
+        "main_llm": main_llm,
+        "adversarial_reviewer": adversarial_reviewer,
+        "generator_3d": generator_3d,
+        "max_adversarial_loops": int(max(1, min(3, max_adversarial_loops))),
+        "target_engine": target_engine,
+        "poly_budget": int(poly_budget),
+        "trim_floor_reflection": bool(trim_floor_reflection),
+        "strict_ref_gate": bool(strict_ref_gate),
+    }
+
+    if in_colab and not is_windows:
+        repo_dir = Path("/content/3d-model-harness")
+        studio_root = Path("/content/studio_runs")
+        hf_cache_dir = Path("/content/hf_cache")
+        weights_dir = Path("/content/models/d1_omni_600m_somi_v2")
+        blender_exe = Path("/content/blender-4.3.2-linux-x64/blender")
+        d1_omni_python = Path(sys.executable)
+
+        # Install missing Python runtime deps & headless Blender 4.3.2 LTS if missing
+        if not dry_run:
+            _ensure_colab_packages()
+        if not blender_exe.is_file() and not dry_run:
+            tar_path = Path("/content/blender.tar.xz")
+            print("[Setup] Downloading headless Blender 4.3.2 LTS (Linux)...")
+            urllib.request.urlretrieve(
+                "https://download.blender.org/release/Blender4.3/blender-4.3.2-linux-x64.tar.xz",
+                tar_path,
+            )
+            _run_cmd(["tar", "-xf", str(tar_path), "-C", "/content/"])
+            tar_path.unlink(missing_ok=True)
+    else:
+        repo_dir = Path(__file__).resolve().parents[2]
+        studio_root = repo_dir / "artifacts" / "studio_runs"
+        hf_cache_dir = Path(os.environ.get("HF_HOME", r"F:\tmp\hf_cache"))
+        weights_dir = Path(r"F:\models\d1_omni_600m_somi_v2")
+        base_cfg = load_config(repo_dir / "harness.toml") if (repo_dir / "harness.toml").is_file() else HarnessConfig()
+        blender_exe = base_cfg.blender_exe
+        d1_omni_python = base_cfg.d1_omni_python if base_cfg.d1_omni_python.is_file() else Path(sys.executable)
+
+    studio_root.mkdir(parents=True, exist_ok=True)
+    hf_cache_dir.mkdir(parents=True, exist_ok=True)
+    weights_dir.mkdir(parents=True, exist_ok=True)
+    os.environ["HF_HOME"] = str(hf_cache_dir)
+
+    # Fetch public Somi v2 weights + warm LiquidAI/d1-omni-600M if missing (zero separate siglip2-large download!)
+    ckpt_file = weights_dir / "somi_d1_omni_v2_lora_and_head.pt"
+    if not dry_run and "somi-d1-omni" in adversarial_reviewer and not ckpt_file.is_file():
+        from huggingface_hub import hf_hub_download
+
+        print("[Setup] Downloading public somi-adversarial-review-decision weights...")
+        dl_dir = weights_dir.parent / "_hf_dl"
+        for fname in ("somi_d1_omni_v2_lora_and_head.pt", "calibration.json"):
+            hf_hub_download(
+                repo_id="nikeshthapa255/somi-adversarial-review-decision",
+                filename=f"d1_omni_600m_v2/{fname}",
+                local_dir=str(dl_dir),
+            )
+            shutil.copy2(dl_dir / "d1_omni_600m_v2" / fname, weights_dir / fname)
+
+    if not dry_run and in_colab and "d1-omni" in adversarial_reviewer:
+        from transformers import AutoModel
+
+        print("[Setup] Warming LiquidAI/d1-omni-600M cache (includes built-in vision tower)...")
+        AutoModel.from_pretrained("LiquidAI/d1-omni-600M", trust_remote_code=True, dtype="auto")
+
+    # Load or synthesize HarnessConfig
+    if (repo_dir / "harness.toml").is_file() and not in_colab:
+        hcfg = load_config(repo_dir / "harness.toml")
+    else:
+        hcfg = HarnessConfig(
+            workspace_dir=repo_dir,
+            artifacts_dir=studio_root,
+            blender_exe=blender_exe,
+            d1_omni_python=d1_omni_python,
+            d1_omni_weights_dir=weights_dir,
+            default_engine=target_engine,  # type: ignore[arg-type]
+        )
+
+    gpu_info = "CPU"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            gpu_info = f"{torch.cuda.get_device_name(0)} ({torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB)"
+    except Exception:
+        pass
+
+    print(
+        f"[Studio Ready] Env={'Colab' if in_colab else 'Local'} | GPU={gpu_info} | "
+        f"MainLLM={main_llm} | Reviewer={adversarial_reviewer} | 3D={generator_3d}"
+    )
+    return StudioContext(
+        in_colab=in_colab,
+        is_windows=is_windows,
+        repo_dir=repo_dir,
+        studio_root=studio_root,
+        hf_cache_dir=hf_cache_dir,
+        weights_dir=weights_dir,
+        blender_exe=blender_exe,
+        d1_omni_python=d1_omni_python,
+        harness_config=hcfg,
+        cfg=cfg,
+    )
+
+
+def prepare_input(
+    ctx: StudioContext,
+    *,
+    input_mode: str = "upload",
+    local_image_path: str = "",
+    image_url: str = "",
+    prompt: str = "",
+    asset_type: str = "prop_organic",
+) -> StudioInput:
+    """Resolve input image (upload | local_path | url | sample) and preview it."""
+    run_id = datetime.now().strftime("run_%Y%m%d_%H%M%S")
+    run_dir = ctx.studio_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    if input_mode == "upload" and ctx.in_colab:
+        from google.colab import files
+
+        uploaded = files.upload()
+        fname = next(iter(uploaded))
+        raw_path = run_dir / fname
+        raw_path.write_bytes(uploaded[fname])
+    elif input_mode == "url":
+        if not image_url.strip():
+            raise ValueError("Provide image_url when input_mode='url'")
+        raw_path = run_dir / "url_input.png"
+        urllib.request.urlretrieve(image_url.strip(), raw_path)
+    elif input_mode == "local_path" and local_image_path.strip() and Path(local_image_path).is_file():
+        src = Path(local_image_path)
+        raw_path = run_dir / src.name
+        shutil.copy2(src, raw_path)
+    else:
+        raw_path = run_dir / "sample_crate.png"
+        im = Image.new("RGB", (512, 512), (220, 224, 230))
+        d = ImageDraw.Draw(im)
+        d.rectangle([120, 120, 392, 392], fill=(155, 98, 52), outline=(70, 42, 20), width=8)
+        im.save(raw_path)
+        if not prompt.strip():
+            prompt = "wooden shipping crate with dark wood frame"
+
+    # Optional in-process rembg preview on Colab (on local Windows, worker.py handles rembg in img23d_venv)
+    clean_ref = raw_path
+    if ctx.in_colab and importlib.util.find_spec("rembg") is not None:
+        import rembg
+
+        im = ImageOps.exif_transpose(Image.open(raw_path)).convert("RGB")
+        im.thumbnail((768, 768), Image.Resampling.LANCZOS)
+        cutout = rembg.remove(im, session=rembg.new_session("u2net"))
+        clean_ref = run_dir / "clean_ref_cutout.png"
+        cutout.save(clean_ref)
+
+    preview = ImageOps.contain(Image.open(clean_ref).convert("RGB"), (360, 360), Image.Resampling.LANCZOS)
+    _display_safe(preview)
+    print(f"[Input Ready] {raw_path.name} | prompt='{prompt}'")
+    return StudioInput(
+        run_dir=run_dir,
+        raw_photo_path=raw_path,
+        clean_ref_path=clean_ref,
+        prompt=prompt.strip() or "3D asset reconstructed from reference image",
+        asset_type=asset_type,
+    )
+
+
+def _generate_3d_colab_triposr(clean_ref: Path, out_glb: Path) -> Path:
+    import numpy as np
+    import torch
+    import trimesh
+
+    tsr_dir = Path("/content/TripoSR")
+    if not tsr_dir.exists():
+        _run_cmd(["git", "clone", "--depth", "1", "https://github.com/VAST-AI-Research/TripoSR.git", str(tsr_dir)])
+        _run_cmd([sys.executable, "-m", "pip", "install", "-q", "omegaconf", "einops", "PyMCubes"])
+    if str(tsr_dir) not in sys.path:
+        sys.path.insert(0, str(tsr_dir))
+
+    import mcubes
+
+    shim = types.ModuleType("torchmcubes")
+
+    def _mc(vol: Any, level: float = 0.0) -> tuple[Any, Any]:
+        v, f = mcubes.marching_cubes(vol.detach().cpu().numpy(), float(level))
+        return torch.from_numpy(v.astype(np.float32)), torch.from_numpy(f.astype(np.int64))
+
+    shim.marching_cubes = _mc  # type: ignore[attr-defined]
+    sys.modules["torchmcubes"] = shim
+
+    from tsr.system import TSR
+    from tsr.utils import resize_foreground
+
+    fg = resize_foreground(Image.open(clean_ref).convert("RGBA"), 0.85)
+    fg_np = np.array(fg).astype(np.float32) / 255.0
+    fg_rgb = fg_np[:, :, :3] * fg_np[:, :, 3:4] + (1.0 - fg_np[:, :, 3:4]) * 0.5
+    proc_img = Image.fromarray((fg_rgb * 255.0).astype(np.uint8))
+
+    tsr = TSR.from_pretrained("stabilityai/TripoSR", config_name="config.yaml", weight_name="model.ckpt")
+    tsr.renderer.set_chunk_size(8192)
+    tsr.half().to("cuda")
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.float16):
+        sc = tsr([proc_img], device="cuda")
+        mesh = tsr.extract_mesh(sc, has_vertex_color=True, resolution=256)[0]
+    mesh.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    mesh.export(out_glb)
+    del tsr, sc
+    torch.cuda.empty_cache()
+    return out_glb
+
+
+def _render_views_blender(blender_exe: Path, in_glb: Path, out_glb: Path, views_dir: Path, yaw_deg: float = 0.0) -> dict[str, Path]:
+    views_dir.mkdir(parents=True, exist_ok=True)
+    script = views_dir / "_render_studio.py"
+    script.write_text(
+        f"""
+import math
+from pathlib import Path
+import bpy
+from mathutils import Euler, Vector
+
+bpy.ops.wm.read_factory_settings(use_empty=True)
+scene = bpy.context.scene
+scene.render.engine = "CYCLES"
+scene.cycles.device = "CPU"
+scene.cycles.samples = 12
+scene.cycles.use_denoising = True
+scene.render.resolution_x = 384
+scene.render.resolution_y = 384
+scene.render.image_settings.file_format = "PNG"
+scene.view_settings.view_transform = "AgX"
+
+world = bpy.data.worlds.new("Studio")
+scene.world = world
+world.use_nodes = True
+world.node_tree.nodes["Background"].inputs[0].default_value = (0.14, 0.15, 0.17, 1.0)
+
+for name, loc, energy in [("Key",(2.2,-2.4,2.6),140),("Fill",(-2.4,-1.6,1.8),75),("Rim",(0.2,2.6,2.2),95)]:
+    ld = bpy.data.lights.new(name, type="AREA"); ld.energy = energy; ld.size = 2.0
+    lo = bpy.data.objects.new(name, ld); scene.collection.objects.link(lo)
+    lo.location = Vector(loc); lo.rotation_euler = (Vector((0,0,0.5))-lo.location).to_track_quat("-Z","Y").to_euler()
+
+bpy.ops.import_scene.gltf(filepath=r"{in_glb}")
+meshes = [o for o in scene.objects if o.type == "MESH" and len(o.data.polygons) > 0]
+bpy.ops.object.select_all(action="DESELECT")
+for o in meshes: o.select_set(True)
+bpy.context.view_layer.objects.active = meshes[0]
+if len(meshes) > 1: bpy.ops.object.join()
+obj = bpy.context.view_layer.objects.active
+bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+if abs({yaw_deg}) > 1e-3:
+    obj.rotation_euler = Euler((0.0, 0.0, math.radians({yaw_deg})), "XYZ")
+    bpy.ops.object.transform_apply(rotation=True)
+
+coords = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+mn = Vector((min(c.x for c in coords), min(c.y for c in coords), min(c.z for c in coords)))
+mx = Vector((max(c.x for c in coords), max(c.y for c in coords), max(c.z for c in coords)))
+sc = 1.0 / max((mx-mn).x, (mx-mn).y, (mx-mn).z, 1e-4)
+obj.scale = (sc, sc, sc); bpy.ops.object.transform_apply(scale=True)
+coords = [obj.matrix_world @ Vector(c) for c in obj.bound_box]
+mn = Vector((min(c.x for c in coords), min(c.y for c in coords), min(c.z for c in coords)))
+mx = Vector((max(c.x for c in coords), max(c.y for c in coords), max(c.z for c in coords)))
+obj.location = Vector((-(mn.x+mx.x)/2, -(mn.y+mx.y)/2, -mn.z))
+bpy.ops.object.transform_apply(location=True)
+
+me = obj.data
+if getattr(me, "color_attributes", None) and len(me.color_attributes) > 0 and not me.materials:
+    mat = bpy.data.materials.new("VCol"); mat.use_nodes = True
+    nt = mat.node_tree; bsdf = nt.nodes["Principled BSDF"]
+    vc = nt.nodes.new("ShaderNodeVertexColor"); vc.layer_name = me.color_attributes[0].name
+    nt.links.new(vc.outputs["Color"], bsdf.inputs["Base Color"])
+    bsdf.inputs["Roughness"].default_value = 0.78
+    me.materials.append(mat)
+
+Path(r"{out_glb}").parent.mkdir(parents=True, exist_ok=True)
+bpy.ops.export_scene.gltf(filepath=r"{out_glb}", export_format="GLB", use_selection=True, export_apply=True)
+
+cam_d = bpy.data.cameras.new("Cam"); cam = bpy.data.objects.new("Cam", cam_d)
+scene.collection.objects.link(cam); scene.camera = cam
+target = Vector((0, 0, 0.5))
+views = {{
+    "hero_3q":(1.45,-1.65,1.15), "front":(0.0,-2.0,0.5), "back":(0.0,2.0,0.5),
+    "left":(-2.0,0.0,0.5), "right":(2.0,0.0,0.5), "top":(0.0,-0.01,2.4),
+    "macro_detail":(0.55,-0.85,0.72),
+}}
+out_dir = Path(r"{views_dir}")
+for vname, loc in views.items():
+    cam.location = Vector(loc)
+    cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
+    scene.render.filepath = str(out_dir / f"{{vname}}.png")
+    bpy.ops.render.render(write_still=True)
+
+# Crisp wireframe view
+wf = bpy.data.materials.new("Wireframe"); wf.use_nodes = True
+nt = wf.node_tree; nt.nodes.clear()
+out_n = nt.nodes.new("ShaderNodeOutputMaterial")
+mix = nt.nodes.new("ShaderNodeMixShader")
+wn = nt.nodes.new("ShaderNodeWireframe"); wn.inputs["Size"].default_value = 0.004
+d_bg = nt.nodes.new("ShaderNodeBsdfDiffuse"); d_bg.inputs["Color"].default_value = (0.78,0.80,0.84,1.0)
+d_ln = nt.nodes.new("ShaderNodeBsdfDiffuse"); d_ln.inputs["Color"].default_value = (0.05,0.06,0.09,1.0)
+nt.links.new(wn.outputs["Fac"], mix.inputs["Fac"])
+nt.links.new(d_bg.outputs["BSDF"], mix.inputs[1]); nt.links.new(d_ln.outputs["BSDF"], mix.inputs[2])
+nt.links.new(mix.outputs["Shader"], out_n.inputs["Surface"])
+me.materials.clear(); me.materials.append(wf)
+cam.location = Vector((1.45,-1.65,1.15))
+cam.rotation_euler = (target - cam.location).to_track_quat("-Z", "Y").to_euler()
+scene.render.filepath = str(out_dir / "wireframe.png")
+bpy.ops.render.render(write_still=True)
+""",
+        encoding="utf-8",
+    )
+    _run_cmd([str(blender_exe), "--background", "--factory-startup", "--python", str(script)])
+    return {p.stem: p for p in sorted(views_dir.glob("*.png"))}
+
+
+def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
+    """1-click end-to-end 3D generation + Stage-5 Adversarial Review loop + visual dashboard."""
+    t0 = time.perf_counter()
+    gen_dir = inp.run_dir / "gen"
+    gen_dir.mkdir(parents=True, exist_ok=True)
+    raw_glb = gen_dir / "generated_raw.glb"
+    clean_ref = inp.clean_ref_path
+
+    # 1. Generate 3D mesh
+    if not ctx.in_colab and ctx.harness_config.img23d_python.is_file():
+        from harness.img23d.runner import Img23dRunner
+
+        backend = "triposr" if "triposr" in ctx.cfg["generator_3d"] else "hunyuan2mini_paint"
+        print(f"[1/3] Generating 3D mesh via local Img23dRunner (backend={backend}, isolated 2-step)...")
+        runner = Img23dRunner(ctx.harness_config)
+        res = _run_async(
+            runner.generate(
+                inp.raw_photo_path,
+                gen_dir,
+                backend=backend,
+                remove_bg=True,
+                bare_first=False,
+                delight=False,
+            )
+        )
+        shutil.copy2(res.mesh_path, raw_glb)
+        if getattr(res, "clean_ref_path", None) and Path(res.clean_ref_path).is_file():
+            clean_ref = Path(res.clean_ref_path)
+    else:
+        print("[1/3] Generating 3D mesh on Colab GPU (TripoSR)...")
+        _generate_3d_colab_triposr(clean_ref, raw_glb)
+
+    # 2. Render & Stage-5 Adversarial Review Loop (max 3)
+    spec = AssetSpec(
+        name=inp.run_dir.name,
+        asset_type=inp.asset_type,  # type: ignore[arg-type]
+        prompt=inp.prompt,
+        pipeline_route="img23d",
+        target_engine=ctx.cfg["target_engine"],
+        poly_budget_tris=ctx.cfg["poly_budget"],
+    )
+    reviewer = VlmReviewer()
+    best: tuple[int, Path, Path, Any, str] | None = None
+    yaw_deg = 0.0
+
+    for loop_i in range(1, ctx.cfg["max_adversarial_loops"] + 1):
+        print(f"[2/3] Loop {loop_i}/{ctx.cfg['max_adversarial_loops']}: Blender 8-view render + Stage-5 review (yaw={yaw_deg:.0f}deg)...")
+        iter_glb = inp.run_dir / f"iter_{loop_i}.glb"
+        views = _render_views_blender(ctx.blender_exe, raw_glb, iter_glb, inp.run_dir / f"iter_{loop_i}_views", yaw_deg=yaw_deg)
+        sheet = stitch_contact_sheet(views, inp.run_dir / f"iter_{loop_i}_sheet.png")
+
+        async def _audit() -> tuple[Any, str]:
+            return await reviewer.critique_renders_d1_omni(
+                spec,
+                sheet,
+                d1_omni_python=ctx.d1_omni_python,
+                weights_dir=ctx.weights_dir,
+                view_paths=views,
+                ref_image_path=clean_ref if ctx.cfg["strict_ref_gate"] else None,
+            )
+
+        critique, decision = _run_async(_audit())
+        print(f"  -> decision={decision.upper()} | passed={critique.passed} | score={critique.overall_score}/100 | defects={len(critique.defects)}")
+        if best is None or critique.overall_score > best[0]:
+            best = (critique.overall_score, iter_glb, sheet, critique, decision)
+        if critique.passed:
+            break
+        if any(d.category == "orientation" for d in critique.defects) and yaw_deg == 0.0:
+            yaw_deg = 180.0
+        else:
+            break
+
+    assert best is not None
+    score, best_glb, best_sheet, critique, decision = best
+    final_glb = inp.run_dir / "final_asset.glb"
+    final_sheet = inp.run_dir / "final_contact_sheet.png"
+    audit_json = inp.run_dir / "audit_report.json"
+    shutil.copy2(best_glb, final_glb)
+    shutil.copy2(best_sheet, final_sheet)
+    audit_json.write_text(
+        json.dumps(
+            {
+                "passed": critique.passed,
+                "decision": decision,
+                "score": score,
+                "elapsed_s": round(time.perf_counter() - t0, 1),
+                "summary": critique.summary,
+                "defects": [d.model_dump() for d in critique.defects],
+                "final_glb": str(final_glb),
+                "final_sheet": str(final_sheet),
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. Presentable Visual Dashboard
+    badge_color = "#1b8a4b" if critique.passed else "#c0392b"
+    badge_text = "PASS" if critique.passed else "DEGRADED"
+    _display_html(
+        f"<div style='padding:10px;border-left:5px solid {badge_color};background:#181a1f;color:#eee;'>"
+        f"<b>Status:</b> <span style='color:{badge_color}'>{badge_text}</span> | "
+        f"<b>Score:</b> {score}/100 | <b>Decision:</b> {decision} | "
+        f"<b>Time:</b> {time.perf_counter()-t0:.1f}s<br><small>{critique.summary}</small></div>"
+    )
+    _display_safe(Image.open(final_sheet))
+
+    if ctx.in_colab:
+        from google.colab import files
+
+        files.download(str(final_glb))
+        files.download(str(final_sheet))
+    else:
+        print(f"[3/3] Done! GLB -> {final_glb} | Sheet -> {final_sheet}")
+
+    return StudioResult(
+        run_dir=inp.run_dir,
+        final_glb=final_glb,
+        final_sheet=final_sheet,
+        audit_json=audit_json,
+        passed=critique.passed,
+        decision=decision,
+        score=score,
+        summary=critique.summary,
+        defects=[d.model_dump() for d in critique.defects],
+    )

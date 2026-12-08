@@ -334,7 +334,7 @@ def evaluate_reference_faithfulness(
     lab_emd_threshold: float = 18.0,
     max_band_de_threshold: float = 28.0,
     siglip_min_sim: float = 0.72,
-    orientation_margin: float = 0.03,
+    orientation_margin: float = 0.01,
 ) -> RefFaithfulnessReport:
     """Run deterministic silhouette/color checks + SigLIP2 cosine similarity against ``ref_image_path``."""
     ref_path = Path(ref_image_path)
