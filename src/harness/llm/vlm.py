@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import json
 import math
+import subprocess
 from pathlib import Path
 from typing import Any
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from harness.llm.client import LocalLlmClient
-from harness.schemas import AssetSpec, QaReport, VisualCritique
+from harness.llm.pixel_audit import merge_pixel_defects, run_deterministic_pixel_audit
+from harness.schemas import AssetSpec, QaReport, VisualCritique, VisualDefect
 
 MAX_CONTACT_SHEET_WIDTH = 1344
 MAX_CONTACT_SHEET_HEIGHT = 896
@@ -338,9 +342,122 @@ class VlmReviewer:
             {"role": "user", "content": user_content},
         ]
 
-        return await llm_client.chat_json(
+        critique = await llm_client.chat_json(
             messages=messages,
             response_model=VisualCritique,
             max_tokens=1536,
             temperature=0.1,
         )
+        pixel_defects = run_deterministic_pixel_audit(Path(sheet_path))
+        return merge_pixel_defects(critique, pixel_defects)
+
+    async def critique_renders_d1_omni(
+        self,
+        spec: AssetSpec,
+        sheet_path: Path,
+        *,
+        d1_omni_python: Path,
+        weights_dir: Path,
+        threshold: float = 0.50,
+    ) -> VisualCritique:
+        """Run fast single-pass d1-omni-600M v2 (~0.32s) + deterministic pixel checks."""
+        cli_script = (
+            Path(__file__).resolve().parents[3]
+            / "scripts"
+            / "siglip2_decision"
+            / "d1_omni_infer_cli.py"
+        )
+        if not cli_script.is_file():
+            raise FileNotFoundError(f"d1-omni CLI script not found: {cli_script}")
+
+        cmd = [
+            str(d1_omni_python),
+            str(cli_script),
+            "--image",
+            str(Path(sheet_path)),
+            "--prompt",
+            spec.prompt,
+            "--weights-dir",
+            str(weights_dir),
+            "--threshold",
+            str(threshold),
+        ]
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            cmd,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        json_line = next(
+            (line.strip() for line in reversed(proc.stdout.splitlines()) if line.strip().startswith("{")),
+            "",
+        )
+        if not json_line:
+            raise RuntimeError(f"d1-omni CLI emitted no JSON payload. stderr={proc.stderr[:400]}")
+        payload = json.loads(json_line)
+        probs: dict[str, float] = payload["probs"]
+        flags: dict[str, bool] = payload["flags"]
+
+        defects: list[VisualDefect] = []
+        if flags.get("prompt_match"):
+            defects.append(
+                VisualDefect(
+                    view="HERO_3Q",
+                    severity="critical",
+                    category="silhouette",
+                    description=f"Asset silhouette does not match requested prompt '{spec.prompt}' (p={probs['prompt_match']:.2f}).",
+                    suggested_fix="Re-generate geometry aligned with the requested subject and silhouette.",
+                )
+            )
+        if flags.get("orientation"):
+            defects.append(
+                VisualDefect(
+                    view="FRONT",
+                    severity="critical",
+                    category="silhouette",
+                    description=f"Asset is rotated 90 degrees sideways or upside-down instead of upright (p={probs['orientation']:.2f}).",
+                    suggested_fix="Rotate mesh upright onto canonical Z-up orientation and apply object transforms.",
+                )
+            )
+        if flags.get("completeness_proportions"):
+            defects.append(
+                VisualDefect(
+                    view="LEFT",
+                    severity="major",
+                    category="missing_part",
+                    description=f"Asset shows truncated/missing limbs or severely squashed proportions (p={probs['completeness_proportions']:.2f}).",
+                    suggested_fix="Restore missing geometry or normalize non-uniform axis scaling.",
+                )
+            )
+        if flags.get("surface_material"):
+            defects.append(
+                VisualDefect(
+                    view="HERO_3Q",
+                    severity="major",
+                    category="surface_artifact",
+                    description=f"Surface shows melted clay blobbing, seam tears, or washed-out material defects (p={probs['surface_material']:.2f}).",
+                    suggested_fix="Refine mesh detail, repair open seams, and re-project clean PBR albedo/roughness.",
+                )
+            )
+
+        max_p = max(probs.values()) if probs else 0.0
+        score = int(max(0, min(100, round(100.0 * (1.0 - 0.85 * max_p)))))
+        if not defects:
+            score = max(score, 85)
+        summary = (
+            f"d1-omni-600M v2 audit ({payload.get('infer_ms', 0.0):.0f} ms): "
+            f"prompt_mismatch={probs.get('prompt_match', 0.0):.2f}, "
+            f"orientation={probs.get('orientation', 0.0):.2f}, "
+            f"completeness={probs.get('completeness_proportions', 0.0):.2f}, "
+            f"surface={probs.get('surface_material', 0.0):.2f}."
+        )
+        critique = VisualCritique(
+            schema_version="1.0",
+            summary=summary,
+            defects=defects,
+            overall_score=score,
+            passed=len(defects) == 0,
+        )
+        pixel_defects = run_deterministic_pixel_audit(Path(sheet_path))
+        return merge_pixel_defects(critique, pixel_defects)

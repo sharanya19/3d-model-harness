@@ -36,6 +36,30 @@ ngl = 99
 min_free_vram_mb = 2800
 allow_exec_bpy = false
 
+[models.somi_audit]
+name = "somi_audit"
+backend = "llama_server"
+model = 'F:\models\gguf\gemma-4-E2B-it-Q4_K_M.gguf'
+vlm_model = 'F:\models\gguf\somi-adversarial-review-Q4_K_M.gguf'
+vlm_mmproj = 'F:\models\gguf\mmproj-somi-adversarial-review-f16.gguf'
+supports_vision = true
+ctx_size = 4096
+ngl = 99
+min_free_vram_mb = 2800
+allow_exec_bpy = false
+
+[models.somi_d1_omni]
+name = "somi_d1_omni"
+backend = "llama_server"
+vlm_backend = "d1_omni"
+model = 'F:\models\gguf\gemma-4-E2B-it-Q4_K_M.gguf'
+vlm_model = 'LiquidAI/d1-omni-600M+somi_v2'
+supports_vision = true
+ctx_size = 4096
+ngl = 99
+min_free_vram_mb = 1800
+allow_exec_bpy = false
+
 [models.high]
 name = "high"
 backend = "llama_server"

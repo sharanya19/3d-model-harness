@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 EngineConvention = Literal["gltf_opengl", "unreal_dx", "unity", "godot"]
 ModelBackend = Literal["llama_server", "ollama"]
+VlmBackend = Literal["llama_server", "ollama", "d1_omni"]
 
 
 class ModelProfile(BaseModel):
@@ -19,6 +20,7 @@ class ModelProfile(BaseModel):
 
     name: str
     backend: ModelBackend = "llama_server"
+    vlm_backend: VlmBackend | None = None
     model: str
     vlm_model: str | None = None
     vlm_mmproj: str | None = None
@@ -60,6 +62,9 @@ class HarnessConfig(BaseModel):
     vlm_mmproj: Path = Path(r"F:\models\gguf\mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf")
     img23d_python: Path = Path(r"F:\byte-dev-img2-3d\.venv\Scripts\python.exe")
     img23d_repo_root: Path = Path(r"F:\byte-dev-img2-3d")
+    d1_omni_python: Path = Path(r"F:\tmp\siglip2_venv\Scripts\python.exe")
+    d1_omni_weights_dir: Path = Path(r"F:\models\d1_omni_600m_somi_v2")
+    d1_omni_threshold: float = 0.50
     vram_budget_mb: int = 5300
     min_free_vram_llm_mb: int = 4400
     min_free_vram_img23d_mb: int = 4000

@@ -133,13 +133,13 @@ class VisualDefect(BaseModel):
 
 
 class VisualCritique(BaseModel):
-    """Structured VLM visual QA critique of multi-view renders."""
+    """Structured VLM visual QA critique of multi-view renders (evidence-first order)."""
 
     schema_version: Literal["1.0"] = SCHEMA_VERSION
-    passed: bool
-    overall_score: int
     summary: str
     defects: list[VisualDefect] = Field(default_factory=list)
+    overall_score: int = Field(ge=0, le=100)
+    passed: bool
 
 
 class AgentAction(BaseModel):

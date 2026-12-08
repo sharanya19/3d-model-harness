@@ -1461,17 +1461,26 @@ class ProductionPipeline:
                 owner="vlm_critique",
                 min_free_vram_mb=profile.min_free_vram_mb,
             ) as lease:
-                await self._start_llm_for_profile(profile, role="vlm")
-                try:
-                    last_critique = await self.vlm_reviewer.critique_renders(
-                        self.llm_client,
+                if profile.vlm_backend == "d1_omni":
+                    last_critique = await self.vlm_reviewer.critique_renders_d1_omni(
                         spec,
                         sheet_path,
-                        current_qa,
-                        uv_layout_path=uv_layout_path,
+                        d1_omni_python=self.config.d1_omni_python,
+                        weights_dir=self.config.d1_omni_weights_dir,
+                        threshold=self.config.d1_omni_threshold,
                     )
-                finally:
-                    await self.llm_client.stop_model()
+                else:
+                    await self._start_llm_for_profile(profile, role="vlm")
+                    try:
+                        last_critique = await self.vlm_reviewer.critique_renders(
+                            self.llm_client,
+                            spec,
+                            sheet_path,
+                            current_qa,
+                            uv_layout_path=uv_layout_path,
+                        )
+                    finally:
+                        await self.llm_client.stop_model()
 
             self._log_llm_turn(
                 store=store,
