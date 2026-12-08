@@ -602,6 +602,23 @@ def _patched_hunyuan_paint_loaders(diffusion_pipeline_cls: Any, torch_mod: Any) 
                 return load_file(st, device="cpu")
         return _orig_tload(f, *args, **kwargs)
 
+    _orig_sqd = None
+    _trimesh = None
+    try:
+        import trimesh as _trimesh_mod
+
+        _trimesh = _trimesh_mod
+        _orig_sqd = _trimesh.Trimesh.simplify_quadric_decimation
+
+        def _compat_sqd(self: Any, percent: Any = None, face_count: Any = None, *args: Any, **kwargs: Any) -> Any:
+            if percent is not None and face_count is None and float(percent) > 1.0:
+                return _orig_sqd(self, percent=None, face_count=int(percent), *args, **kwargs)
+            return _orig_sqd(self, percent, face_count, *args, **kwargs)
+
+        _trimesh.Trimesh.simplify_quadric_decimation = _compat_sqd  # type: ignore[method-assign]
+    except ImportError:
+        pass
+
     diffusion_pipeline_cls.from_pretrained = _trusted_fp
     torch_mod.load = _st_load
     try:
@@ -609,6 +626,8 @@ def _patched_hunyuan_paint_loaders(diffusion_pipeline_cls: Any, torch_mod: Any) 
     finally:
         diffusion_pipeline_cls.from_pretrained = classmethod(_orig_fp)
         torch_mod.load = _orig_tload
+        if _trimesh is not None and _orig_sqd is not None:
+            _trimesh.Trimesh.simplify_quadric_decimation = _orig_sqd  # type: ignore[method-assign]
 
 
 def _generate_3d_colab_hunyuan(
