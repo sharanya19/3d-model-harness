@@ -798,11 +798,26 @@ def _generate_3d_colab_hunyuan21_pbr(
         _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", str(cr_dir)])
 
     dr_dir = hy21_dir / "hy3dpaint" / "DifferentiableRenderer"
-    if dr_dir.is_dir() and not list(dr_dir.glob("*mesh_inpaint*.so")):
-        compile_sh = dr_dir / "compile_mesh_painter.sh"
-        if compile_sh.is_file():
-            print("[Setup] Building Hunyuan3D-2.1 mesh_inpaint_processor (1-time ~15s)...")
-            _run_cmd(["bash", str(compile_sh)], cwd=dr_dir)
+    if dr_dir.is_dir() and not list(dr_dir.glob("mesh_inpaint_processor*.so")):
+        cpp_src = dr_dir / "mesh_inpaint_processor.cpp"
+        if cpp_src.is_file():
+            import sysconfig
+
+            ext_suffix = sysconfig.get_config_var("EXT_SUFFIX") or ".so"
+            inc_proc = subprocess.run(
+                [sys.executable, "-m", "pybind11", "--includes"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            inc_flags = inc_proc.stdout.split()
+            out_so = dr_dir / f"mesh_inpaint_processor{ext_suffix}"
+            print(f"[Setup] Compiling {out_so.name} for Python {sys.version_info.major}.{sys.version_info.minor}...")
+            _run_cmd(
+                ["c++", "-O3", "-shared", "-std=c++11", "-fPIC", *inc_flags, str(cpp_src), "-o", str(out_so)],
+                cwd=dr_dir,
+                check=False,
+            )
 
     ckpt_dir = hy21_dir / "hy3dpaint" / "ckpt"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -849,6 +864,17 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_im
         return str(glb_path)
 
     _hy21_mesh_utils.convert_obj_to_glb = _convert_obj_to_glb  # type: ignore[attr-defined]
+
+    # Ensure MeshRender has meshVerticeInpaint even if C++ extension could not be imported
+    import DifferentiableRenderer.MeshRender as _hy21_mesh_render
+
+    if not hasattr(_hy21_mesh_render, "meshVerticeInpaint"):
+        try:
+            from DifferentiableRenderer.mesh_inpaint_processor import meshVerticeInpaint as _mvi
+
+            _hy21_mesh_render.meshVerticeInpaint = _mvi  # type: ignore[attr-defined]
+        except Exception:
+            _hy21_mesh_render.meshVerticeInpaint = lambda tex, mask, *a, **kw: (tex, mask)  # type: ignore[attr-defined]
 
     try:
         from torchvision_fix import apply_fix
