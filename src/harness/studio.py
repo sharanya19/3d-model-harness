@@ -444,6 +444,36 @@ def _ensure_colab_hunyuan_repo() -> Path:
     return hy_dir
 
 
+def _remap_dinov2_state_dict(state_dict: dict[str, Any], expected_keys: set[str]) -> dict[str, Any]:
+    """Remap transformers-4.x Dinov2Model (attention + SwiGLU) keys to transformers-5.x keys."""
+    if not any(".attention.q_proj." in k for k in expected_keys):
+        return state_dict
+
+    remapped: dict[str, Any] = {}
+    for k, v in state_dict.items():
+        if ".mlp.weights_in." in k:
+            gate_k = k.replace(".mlp.weights_in.", ".mlp.gate_proj.")
+            up_k = k.replace(".mlp.weights_in.", ".mlp.up_proj.")
+            if gate_k in expected_keys and up_k in expected_keys:
+                half = v.shape[0] // 2
+                g, u = v[:half], v[half:]
+                remapped[gate_k] = g.contiguous() if hasattr(g, "contiguous") else g
+                remapped[up_k] = u.contiguous() if hasattr(u, "contiguous") else u
+                continue
+        nk = k
+        nk = nk.replace(".attention.attention.query.", ".attention.q_proj.")
+        nk = nk.replace(".attention.attention.key.", ".attention.k_proj.")
+        nk = nk.replace(".attention.attention.value.", ".attention.v_proj.")
+        nk = nk.replace(".attention.output.dense.", ".attention.o_proj.")
+        nk = nk.replace(".mlp.weights_out.", ".mlp.down_proj.")
+        if nk not in expected_keys:
+            alt = nk.replace(".intermediate.dense.", ".mlp.fc1.").replace(".output.dense.", ".mlp.fc2.")
+            if alt in expected_keys:
+                nk = alt
+        remapped[nk] = v
+    return remapped
+
+
 def _generate_3d_colab_hunyuan(clean_ref: Path, out_glb: Path, *, full_model: bool, poly_budget: int) -> Path:
     """Run Hunyuan3D-2.0 Full or 2mini shape generation + Hunyuan3D-Paint PBR texturing on Colab GPU."""
     import gc
@@ -473,13 +503,24 @@ def _generate_3d_colab_hunyuan(clean_ref: Path, out_glb: Path, *, full_model: bo
     target_faces = max(int(poly_budget), 25000 if full_model else 15000)
 
     print(f"  -> ShapeGen: {repo_id}/{subfolder} (steps={steps}, octree={octree_res}, VRAM={vram_gb:.1f} GB)")
-    shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
-        repo_id,
-        subfolder=subfolder,
-        use_safetensors=True,
-        variant="fp16",
-        torch_dtype=torch.float16,
-    )
+    _orig_mod_load = torch.nn.Module.load_state_dict
+
+    def _compat_mod_load(self: Any, state_dict: dict[str, Any], strict: bool = True, assign: bool = False) -> Any:
+        if self.__class__.__name__ == "SingleImageEncoder":
+            state_dict = _remap_dinov2_state_dict(state_dict, set(self.state_dict().keys()))
+        return _orig_mod_load(self, state_dict, strict=strict, assign=assign)
+
+    torch.nn.Module.load_state_dict = _compat_mod_load  # type: ignore[method-assign]
+    try:
+        shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+            repo_id,
+            subfolder=subfolder,
+            use_safetensors=True,
+            variant="fp16",
+            dtype=torch.float16,
+        )
+    finally:
+        torch.nn.Module.load_state_dict = _orig_mod_load  # type: ignore[method-assign]
     shape_pipe.to("cuda")
     mesh = shape_pipe(
         image=rgba_img,

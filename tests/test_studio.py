@@ -5,7 +5,47 @@ import json
 import ast
 from pathlib import Path
 
-from harness.studio import PRESETS, _remap_triposr_vit_state_dict, _run_async, prepare_input, setup_studio
+from harness.studio import (
+    PRESETS,
+    _remap_dinov2_state_dict,
+    _remap_triposr_vit_state_dict,
+    _run_async,
+    prepare_input,
+    setup_studio,
+)
+
+
+def test_remap_dinov2_state_dict_for_transformers_v5() -> None:
+    import numpy as np
+
+    w_in = np.arange(24, dtype=np.float32).reshape(8, 3)
+    b_in = np.arange(8, dtype=np.float32)
+    v4_ckpt = {
+        "main_image_encoder.model.encoder.layer.0.attention.attention.query.weight": np.ones((2, 2)),
+        "main_image_encoder.model.encoder.layer.0.attention.attention.key.bias": np.ones(2),
+        "main_image_encoder.model.encoder.layer.0.attention.attention.value.weight": np.ones((2, 2)),
+        "main_image_encoder.model.encoder.layer.0.attention.output.dense.weight": np.ones((2, 2)),
+        "main_image_encoder.model.encoder.layer.0.mlp.weights_in.weight": w_in,
+        "main_image_encoder.model.encoder.layer.0.mlp.weights_in.bias": b_in,
+        "main_image_encoder.model.encoder.layer.0.mlp.weights_out.weight": np.ones((3, 4)),
+    }
+    v5_expected = {
+        "main_image_encoder.model.encoder.layer.0.attention.q_proj.weight",
+        "main_image_encoder.model.encoder.layer.0.attention.k_proj.bias",
+        "main_image_encoder.model.encoder.layer.0.attention.v_proj.weight",
+        "main_image_encoder.model.encoder.layer.0.attention.o_proj.weight",
+        "main_image_encoder.model.encoder.layer.0.mlp.gate_proj.weight",
+        "main_image_encoder.model.encoder.layer.0.mlp.up_proj.weight",
+        "main_image_encoder.model.encoder.layer.0.mlp.gate_proj.bias",
+        "main_image_encoder.model.encoder.layer.0.mlp.up_proj.bias",
+        "main_image_encoder.model.encoder.layer.0.mlp.down_proj.weight",
+    }
+    out = _remap_dinov2_state_dict(v4_ckpt, v5_expected)
+    assert set(out.keys()) == v5_expected
+    assert np.array_equal(out["main_image_encoder.model.encoder.layer.0.mlp.gate_proj.weight"], w_in[:4])
+    assert np.array_equal(out["main_image_encoder.model.encoder.layer.0.mlp.up_proj.weight"], w_in[4:])
+    assert np.array_equal(out["main_image_encoder.model.encoder.layer.0.mlp.gate_proj.bias"], b_in[:4])
+    assert np.array_equal(out["main_image_encoder.model.encoder.layer.0.mlp.up_proj.bias"], b_in[4:])
 
 
 def test_remap_triposr_vit_state_dict_for_transformers_v5() -> None:
