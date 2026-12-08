@@ -6,9 +6,9 @@ Async subprocess adapter (`runner.py`) and pluggable input stylizer (`stylizer.p
 ## Interface
 - `[runner.py:Img23dBackend]`: Literal type for supported backends (`"triposr"`, `"hunyuan2mini"`, `"hunyuan2mini_paint"`), re-exported in `__init__.py`.
 - `[runner.py:Img23dError]`: Exception raised on worker non-zero exit, timeout, or missing/invalid `IMG23D_RESULT` output.
-- `[runner.py:Img23dResult]`: Pydantic model holding `schema_version` (`"1.0"`), `mesh_path`, `texture_paths`, `cutout_path`, `backend`, `elapsed_s`, `peak_vram_mb`, and `warnings`.
+- `[runner.py:Img23dResult]`: Pydantic model holding `schema_version` (`"1.0"`), `mesh_path`, `texture_paths`, `cutout_path`, `clean_ref_path`, `backend`, `elapsed_s`, `peak_vram_mb`, `paint_failed`, `paint_error`, and `warnings`.
 - `[runner.py:parse_img23d_result]`: Scans worker stdout in reverse for the final `IMG23D_RESULT {...}` JSON line and validates it as `Img23dResult`.
-- `[runner.py:Img23dRunner]`: Subprocess runner exposing `build_command(...)` (with `bare_first: bool = True`, `stylize_input: str = "none"`), `build_env()`, `async generate(..., bare_first=True, stylize_input="none")`, and `async generate_from_request(request: Img23dRequest, timeout_s=600.0)`.
+- `[runner.py:Img23dRunner]`: Subprocess runner exposing `build_command(...)` (with `bare_first: bool = True`, `stylize_input: str = "none"`, `paint_only`, `base_mesh`), `build_env()`, `async generate(...)` (automatically splitting `hunyuan2mini_paint` into two sequential isolated OS subprocesses: `hunyuan2mini` -> `--paint-only --base-mesh` to prevent Windows `[WinError 1455]`), `async paint_mesh(...)`, and `async generate_from_request(request: Img23dRequest, timeout_s=600.0)`.
 - `[stylizer.py:PIXAR_APOSE_PROMPT_TEMPLATE]`, `[stylizer.py:StylizerError]`, `[stylizer.py:ImageStylizer]`: Pluggable pre-3D stylizer (re-exported in `__init__.py`) exposing `requires_gpu(mode)`, `build_pixar_prompt(prompt, bg_hex)`, and `async stylize(request: StylizerRequest, timeout_s=300.0)`.
 
 ## Invariants

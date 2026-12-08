@@ -11,7 +11,9 @@ Supervises local LLM and VLM inference for asset planning, procedural `bpy` mode
 - `[vlm.py:MAX_CONTACT_SHEET_WIDTH]`, `[vlm.py:MAX_CONTACT_SHEET_HEIGHT]`: Contact-sheet upper pixel dimensions (`1344` x `896`).
 - `[vlm.py:stitch_contact_sheet]`: Composes rendered view PNGs into a labeled contact sheet PNG.
 - `[vlm.py:encode_image_data_url]`: Resizes an image to `max_dim` (default `1280`) and encodes it as a `data:image/png;base64,...` URL.
-- `[vlm.py:VlmReviewer]`: Multimodal visual QA reviewer (`critique_renders(llm_client, spec, sheet_path, qa_report, uv_layout_path=None) -> VisualCritique`).
+- `[vlm.py:VlmReviewer]`: Multimodal visual QA reviewer exposing `critique_renders(...)` (GGUF VLM) and `critique_renders_d1_omni(...)` (Jev 4-persona `LiquidAI/d1-omni-600M` v2 review + per-tile pixel audit + reference faithfulness + strict `abstain -> passed=False` gate + blank-prompt Img23D guard).
+- `[pixel_audit.py:run_deterministic_pixel_audit]`, `[pixel_audit.py:run_deterministic_pixel_audit_views]`, `[pixel_audit.py:merge_pixel_defects]`: Pure-CPU deterministic pixel checks (`missing_material`, `glare_blowout`, `uv_border_flash`, `unpainted_monochrome_clay`) across raw view tiles or stitched sheets.
+- `[ref_faithfulness.py:RefFaithfulnessReport]`, `[ref_faithfulness.py:evaluate_reference_faithfulness]`, `[ref_faithfulness.py:compute_silhouette_metrics]`, `[ref_faithfulness.py:compute_lab_color_metrics]`: Reference faithfulness gate combining best-aligned `FRONT`/`HERO_3Q` silhouette Mask IoU (`>= 0.55`), 3-band CIELAB Color EMD, and cosine similarity via `d1-omni`'s built-in 94M vision tower (`sim_back > max(sim_front, sim_hero) + 0.005` reversed-orientation check).
 
 ## Invariants
 - `[client.py:build_llama_server_command]`: Always passes `-fa on`, `-ctk q8_0`, `-ctv q8_0`, and `--parallel 1`, defaulting to `ctx_size=8192` and `ngl=26` to fit within 6 GB VRAM.

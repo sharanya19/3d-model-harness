@@ -20,11 +20,11 @@ Stage 2: Base Generation
   Route A (procedural_bpy):
     CPU-only BlenderSupervisor + [GpuLease] Coding LLM loop (AgentAction: tier1_op | exec_bpy | finish)
   Route B (img23d / hybrid):
-    [GpuLease] -> Img23dRunner one-shot subprocess -> release lease -> import raw mesh into CPU Blender
+    [GpuLease] -> Img23dRunner isolated subprocesses (hunyuan2mini -> --paint-only --base-mesh for 2-step paint) -> release lease -> import raw mesh into CPU Blender
 
 Stage 3: Productionization
   CPU Blender: set_units_metric -> normalize_transform_pivot -> cleanup_mesh
-               -> retopo_mesh(keep_highpoly=True, hidden *_highpoly) -> unwrap_pack_uvs -> checkpoint
+               -> retopo_mesh(keep_highpoly=True, hidden *_highpoly) -> unwrap_pack_uvs(shape_method="CONVEX", timeout_s=300) -> checkpoint
   [GpuLease] -> Isolated GPU Blender Cycles: bake_pbr_maps (1 map at a time) -> release lease
   CPU Blender: optional delight_albedo_cpu -> build_pbr_material
                -> optional auto_rig_humanoid (when --rig) -> optional hidden LODs
@@ -34,14 +34,14 @@ Stage 4: Deterministic Geometric QA & Monotone Repair Loop
   If failed & budget remains: [GpuLease] Coding LLM repair -> apply -> validate_qa
   Monotone guard: if repair worsens qa.score, auto-rollback to store.best_blend_path
 
-Stage 5: Multi-View Render + VLM Visual Critique Loop (unless --skip-vlm)
+Stage 5: Multi-View Render + Jev Adversarial Review & Deterministic Defect-to-Tool Loop (unless --skip-vlm)
   CPU Blender: render 6 canonical views + macro_detail + wireframe + UV layout -> stitch_contact_sheet (<= 1344x896)
-  [GpuLease] -> VLM (active [models.<tier>] VLM + mmproj, e.g. gemma-4-E2B-it or Qwen2.5-VL-3B) -> VisualCritique -> stop VLM -> release lease
-  If failed & budget remains: Coding LLM repair -> re-validate GeoQA -> re-render
+  [GpuLease] -> Somi d1-omni-600M v2 Jev 4-persona review ([models.somi_d1_omni]) + per-tile Pixel Audit + Reference Faithfulness (reusing d1-omni's built-in 94M vision tower) -> strict abstain->passed=False gate -> release lease
+  If failed & budget remains (up to 3 loops): deterministic Defect-to-Tool Router (repaint_hunyuan_isolated | reorient_canonical | delight_and_dilate_uv | cleanup_mesh) -> re-render & track best_visual_blend_path
 
 Stage 6: Export & Manifest Finalization
   Export .glb / .fbx / .usd with engine normal convention (gltf_opengl | unreal_dx | unity | godot)
-  Write artifacts/<run_id>/manifest.json (status: "completed" | "degraded")
+  Write artifacts/<run_id>/manifest.json (status: "completed" | "degraded", best_visual_score, failed_gates)
 ```
 
 ### Key Safety Guarantees
@@ -69,7 +69,7 @@ Stage 6: Export & Manifest Finalization
 
 ### Option A — Interactive Colab / Studio Notebook (Recommended)
 
-Open the editable Google Drive Colab notebook (**3D Harness Studio**, with 1-click setup, presets + 3-model selectors, photo upload, and 3-loop Jev adversarial review):
+Open the minimal 4-cell Google Drive Colab notebook powered by [`src/harness/studio.py`](./src/harness/studio.py) (**3D Harness Studio** — 1-click setup, presets + 3-model selectors, `Hunyuan3D-2.1 Full PBR` (`768 px` paint + `spandrel` RealESRGAN) / `Hunyuan3D-2.0 Octree 512` / `TRELLIS` / `Hunyuan3D-2mini` / `TripoSR`, `INPUT_IMAGE_SIZE` selector, vision auto-prompting, 3-loop Somi Jev review, and opt-in Cell 4 download):
 - **[Open `3d_harness_studio.ipynb` in Google Colab](https://colab.research.google.com/drive/1bJIAoiKOZxqnsl3qx2tSKbwxWW-yVXGm)**
 
 ### Option B — Local CLI (`uv`)
