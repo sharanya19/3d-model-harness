@@ -312,7 +312,7 @@ def prepare_input(
         import rembg
 
         im = ImageOps.exif_transpose(Image.open(raw_path)).convert("RGB")
-        im.thumbnail((768, 768), Image.Resampling.LANCZOS)
+        im.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
         cutout = rembg.remove(im, session=rembg.new_session("u2net"))
         clean_ref = run_dir / "clean_ref_cutout.png"
         cutout.save(clean_ref)
@@ -399,6 +399,138 @@ def _generate_3d_colab_triposr(clean_ref: Path, out_glb: Path) -> Path:
     out_glb.parent.mkdir(parents=True, exist_ok=True)
     mesh.export(out_glb)
     del tsr, sc
+    torch.cuda.empty_cache()
+    return out_glb
+
+
+def _ensure_colab_hunyuan_repo() -> Path:
+    """Clone Hunyuan3D-2 and build its Linux texture rasterizer/renderer extensions once on Colab."""
+    hy_dir = Path("/content/Hunyuan3D-2")
+    if not hy_dir.exists():
+        print("[Setup] Cloning Tencent-Hunyuan/Hunyuan3D-2...")
+        _run_cmd(["git", "clone", "--depth", "1", "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.git", str(hy_dir)])
+
+    hy_deps = [
+        ("diffusers", "diffusers"),
+        ("einops", "einops"),
+        ("omegaconf", "omegaconf"),
+        ("pymeshlab", "pymeshlab"),
+        ("pygltflib", "pygltflib"),
+        ("xatlas", "xatlas"),
+        ("cv2", "opencv-python-headless"),
+        ("skimage", "scikit-image"),
+        ("pybind11", "pybind11"),
+        ("ninja", "ninja"),
+    ]
+    missing = [pkg for mod, pkg in hy_deps if importlib.util.find_spec(mod) is None]
+    if missing:
+        print(f"[Setup] Installing Hunyuan3D-2 deps: {', '.join(missing)}...")
+        _run_cmd([sys.executable, "-m", "pip", "install", "-q", *missing])
+
+    if str(hy_dir) not in sys.path:
+        sys.path.insert(0, str(hy_dir))
+
+    if importlib.util.find_spec("custom_rasterizer") is None:
+        cr_dir = hy_dir / "hy3dgen" / "texgen" / "custom_rasterizer"
+        print("[Setup] Building Hunyuan3D-2 custom_rasterizer (1-time ~45s)...")
+        _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", str(cr_dir)])
+
+    dr_dir = hy_dir / "hy3dgen" / "texgen" / "differentiable_renderer"
+    if not list(dr_dir.glob("mesh_processor*.so")):
+        print("[Setup] Building Hunyuan3D-2 mesh_processor extension (1-time ~15s)...")
+        _run_cmd([sys.executable, "setup.py", "build_ext", "--inplace"], cwd=dr_dir)
+
+    importlib.invalidate_caches()
+    return hy_dir
+
+
+def _generate_3d_colab_hunyuan(clean_ref: Path, out_glb: Path, *, full_model: bool, poly_budget: int) -> Path:
+    """Run Hunyuan3D-2.0 Full or 2mini shape generation + Hunyuan3D-Paint PBR texturing on Colab GPU."""
+    import gc
+    import torch
+
+    _ensure_colab_hunyuan_repo()
+    from diffusers import DiffusionPipeline
+    from hy3dgen.shapegen import (
+        DegenerateFaceRemover,
+        FaceReducer,
+        FloaterRemover,
+        Hunyuan3DDiTFlowMatchingPipeline,
+    )
+    from hy3dgen.texgen import Hunyuan3DPaintPipeline
+
+    vram_gb = (
+        torch.cuda.get_device_properties(0).total_memory / 1e9
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    rgba_img = Image.open(clean_ref).convert("RGBA")
+
+    repo_id = "tencent/Hunyuan3D-2" if full_model else "tencent/Hunyuan3D-2mini"
+    subfolder = "hunyuan3d-dit-v2-0" if full_model else "hunyuan3d-dit-v2-mini"
+    steps = 50 if full_model else 30
+    octree_res = 384 if (full_model and vram_gb >= 18.0) else 256
+    target_faces = max(int(poly_budget), 25000 if full_model else 15000)
+
+    print(f"  -> ShapeGen: {repo_id}/{subfolder} (steps={steps}, octree={octree_res}, VRAM={vram_gb:.1f} GB)")
+    shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+        repo_id,
+        subfolder=subfolder,
+        use_safetensors=True,
+        variant="fp16",
+        torch_dtype=torch.float16,
+    )
+    shape_pipe.to("cuda")
+    mesh = shape_pipe(
+        image=rgba_img,
+        num_inference_steps=steps,
+        guidance_scale=5.5,
+        octree_resolution=octree_res,
+        num_chunks=20000,
+        generator=torch.Generator(device="cuda").manual_seed(1234),
+    )[0]
+    mesh = FloaterRemover()(mesh)
+    mesh = DegenerateFaceRemover()(mesh)
+    mesh = FaceReducer()(mesh, max_facenum=target_faces)
+
+    del shape_pipe
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    # Patch diffusers trust_remote_code + safetensors fallback for Hunyuan3D-Paint
+    _orig_fp = DiffusionPipeline.from_pretrained.__func__
+
+    @classmethod
+    def _trusted_fp(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        if "custom_pipeline" in kwargs:
+            kwargs.setdefault("trust_remote_code", True)
+        return _orig_fp(cls, *args, **kwargs)
+
+    _orig_tload = torch.load
+
+    def _st_load(f: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(f, (str, os.PathLike)) and str(f).endswith("diffusion_pytorch_model.bin") and not os.path.exists(f):
+            st = str(f)[:-4] + ".safetensors"
+            if os.path.exists(st):
+                from safetensors.torch import load_file
+
+                return load_file(st, device="cpu")
+        return _orig_tload(f, *args, **kwargs)
+
+    DiffusionPipeline.from_pretrained = _trusted_fp
+    torch.load = _st_load
+    try:
+        print("  -> TexGen: tencent/Hunyuan3D-2 (hunyuan3d-paint-v2-0, 360deg PBR paint)...")
+        paint_pipe = Hunyuan3DPaintPipeline.from_pretrained("tencent/Hunyuan3D-2")
+        textured = paint_pipe(mesh, image=rgba_img)
+    finally:
+        DiffusionPipeline.from_pretrained = classmethod(_orig_fp)
+        torch.load = _orig_tload
+
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    textured.export(out_glb)
+    del paint_pipe, mesh, textured
+    gc.collect()
     torch.cuda.empty_cache()
     return out_glb
 
@@ -536,8 +668,20 @@ def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
         if getattr(res, "clean_ref_path", None) and Path(res.clean_ref_path).is_file():
             clean_ref = Path(res.clean_ref_path)
     else:
-        print("[1/3] Generating 3D mesh on Colab GPU (TripoSR)...")
-        _generate_3d_colab_triposr(clean_ref, raw_glb)
+        gen_choice = ctx.cfg["generator_3d"]
+        if "triposr" in gen_choice:
+            print("[1/3] Generating 3D mesh on Colab GPU (TripoSR)...")
+            _generate_3d_colab_triposr(clean_ref, raw_glb)
+        else:
+            use_full = "hunyuan2_full" in gen_choice
+            label = "Hunyuan3D-2.0 Full + Paint" if use_full else "Hunyuan3D-2mini + Paint"
+            print(f"[1/3] Generating 3D mesh on Colab GPU ({label})...")
+            _generate_3d_colab_hunyuan(
+                clean_ref,
+                raw_glb,
+                full_model=use_full,
+                poly_budget=ctx.cfg["poly_budget"],
+            )
 
     # 2. Render & Stage-5 Adversarial Review Loop (max 3)
     spec = AssetSpec(
@@ -614,13 +758,9 @@ def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
     )
     _display_safe(Image.open(final_sheet))
 
+    print(f"[3/3] Done! GLB -> {final_glb} | Sheet -> {final_sheet}")
     if ctx.in_colab:
-        from google.colab import files
-
-        files.download(str(final_glb))
-        files.download(str(final_sheet))
-    else:
-        print(f"[3/3] Done! GLB -> {final_glb} | Sheet -> {final_sheet}")
+        print("Tip: Run Cell 4 (Download Results) only when you want to download the .glb / contact sheet.")
 
     return StudioResult(
         run_dir=inp.run_dir,
@@ -633,3 +773,28 @@ def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
         summary=critique.summary,
         defects=[d.model_dump() for d in critique.defects],
     )
+
+
+def download_results(
+    ctx: StudioContext,
+    result: StudioResult,
+    *,
+    include_sheet: bool = True,
+    include_audit: bool = False,
+) -> None:
+    """Explicit opt-in download (Cell 4) so Colab does not trigger unwanted browser downloads."""
+    targets = [result.final_glb]
+    if include_sheet:
+        targets.append(result.final_sheet)
+    if include_audit:
+        targets.append(result.audit_json)
+
+    if ctx.in_colab:
+        from google.colab import files
+
+        for p in targets:
+            if p.is_file():
+                files.download(str(p))
+    else:
+        for p in targets:
+            print(f"[Artifact] {p}")

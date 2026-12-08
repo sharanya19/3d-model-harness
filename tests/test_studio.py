@@ -83,7 +83,7 @@ def test_local_studio_notebook_is_minimal_and_valid_python() -> None:
     nb = json.loads(raw)
     assert nb["nbformat"] == 4 and nb["nbformat_minor"] >= 5
     code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
-    assert len(code_cells) == 3
+    assert len(code_cells) == 4
     for cell in code_cells:
         assert cell.get("id")
         ast.parse("".join(cell["source"]))
