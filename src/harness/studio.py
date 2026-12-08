@@ -522,6 +522,7 @@ def _ensure_colab_hunyuan_repo() -> Path:
         ("ninja", "ninja"),
         ("pytorch_lightning", "pytorch-lightning"),
         ("kornia", "kornia"),
+        ("fast_simplification", "fast-simplification"),
     ]
     missing = [pkg for mod, pkg in hy_deps if not _has_module(mod)]
     if missing:
@@ -730,6 +731,7 @@ def _generate_3d_colab_hunyuan21_pbr(
         ("ninja", "ninja"),
         ("pytorch_lightning", "pytorch-lightning"),
         ("kornia", "kornia"),
+        ("fast_simplification", "fast-simplification"),
     ]
     missing = [pkg for mod, pkg in hy_deps if not _has_module(mod)]
     if missing:
@@ -836,25 +838,28 @@ bpy.ops.export_scene.gltf(filepath=r"{glb_path}", export_format="GLB", export_im
     rgba_img = Image.open(clean_ref).convert("RGBA")
     untextured_glb = out_glb.parent / "_hy21_untextured.glb"
 
-    _orig_mod_load = torch.nn.Module.load_state_dict
+    if untextured_glb.is_file():
+        print(f"  -> Reusing cached untextured shape mesh: {untextured_glb.name}")
+    else:
+        _orig_mod_load = torch.nn.Module.load_state_dict
 
-    def _compat_mod_load(self: Any, state_dict: dict[str, Any], strict: bool = True, assign: bool = False) -> Any:
-        if self.__class__.__name__ == "SingleImageEncoder":
-            state_dict = _remap_dinov2_state_dict(state_dict, set(self.state_dict().keys()))
-        return _orig_mod_load(self, state_dict, strict=strict, assign=assign)
+        def _compat_mod_load(self: Any, state_dict: dict[str, Any], strict: bool = True, assign: bool = False) -> Any:
+            if self.__class__.__name__ == "SingleImageEncoder":
+                state_dict = _remap_dinov2_state_dict(state_dict, set(self.state_dict().keys()))
+            return _orig_mod_load(self, state_dict, strict=strict, assign=assign)
 
-    torch.nn.Module.load_state_dict = _compat_mod_load  # type: ignore[method-assign]
-    try:
-        print("  -> ShapeGen (Hunyuan3D-2.1 3.3B DiT)...")
-        shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
-    finally:
-        torch.nn.Module.load_state_dict = _orig_mod_load  # type: ignore[method-assign]
+        torch.nn.Module.load_state_dict = _compat_mod_load  # type: ignore[method-assign]
+        try:
+            print("  -> ShapeGen (Hunyuan3D-2.1 3.3B DiT)...")
+            shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
+        finally:
+            torch.nn.Module.load_state_dict = _orig_mod_load  # type: ignore[method-assign]
 
-    mesh = shape_pipe(image=rgba_img)[0]
-    mesh.export(untextured_glb)
-    del shape_pipe, mesh
-    gc.collect()
-    torch.cuda.empty_cache()
+        mesh = shape_pipe(image=rgba_img)[0]
+        mesh.export(untextured_glb)
+        del shape_pipe, mesh
+        gc.collect()
+        torch.cuda.empty_cache()
 
     print("  -> PBR TexGen (Hunyuan3D-2.1 Albedo + Metallic + Roughness)...")
     prev_cwd = os.getcwd()
