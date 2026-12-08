@@ -348,7 +348,7 @@ class VlmReviewer:
             max_tokens=1536,
             temperature=0.1,
         )
-        pixel_defects = run_deterministic_pixel_audit(Path(sheet_path))
+        pixel_defects = run_deterministic_pixel_audit(Path(sheet_path), prompt=spec.prompt)
         return merge_pixel_defects(critique, pixel_defects)
 
     async def critique_renders_d1_omni(
@@ -359,8 +359,15 @@ class VlmReviewer:
         d1_omni_python: Path,
         weights_dir: Path,
         threshold: float = 0.50,
-    ) -> VisualCritique:
-        """Run fast single-pass d1-omni-600M v2 (~0.32s) + deterministic pixel checks."""
+        tau_low: float = 0.35,
+        tau_high: float = 0.72,
+        max_disagreement: float = 0.25,
+    ) -> tuple[VisualCritique, str]:
+        """Run Jev-style single-pass d1-omni-600M v2 (~0.40s) + deterministic pixel checks.
+
+        Returns ``(VisualCritique, decision)`` where ``decision`` is one of
+        ``"pass"``, ``"fail"``, or ``"abstain"`` (triggering optional Tier-2 VLM escalation).
+        """
         cli_script = (
             Path(__file__).resolve().parents[3]
             / "scripts"
@@ -381,6 +388,12 @@ class VlmReviewer:
             str(weights_dir),
             "--threshold",
             str(threshold),
+            "--tau-low",
+            str(tau_low),
+            "--tau-high",
+            str(tau_high),
+            "--max-disagreement",
+            str(max_disagreement),
         ]
         proc = await asyncio.to_thread(
             subprocess.run,
@@ -397,56 +410,120 @@ class VlmReviewer:
             raise RuntimeError(f"d1-omni CLI emitted no JSON payload. stderr={proc.stderr[:400]}")
         payload = json.loads(json_line)
         probs: dict[str, float] = payload["probs"]
+        disagreement: dict[str, float] = payload.get("disagreement", {})
         flags: dict[str, bool] = payload["flags"]
+        decision: str = str(payload.get("decision", "fail" if any(flags.values()) else "pass"))
+        worst_view: str = str(payload.get("worst_view", "HERO_3Q"))
+        surf_kind: str = str(payload.get("surface_defect_kind", "melted_clay_blobbing"))
+
+        valid_views = {"HERO_3Q", "FRONT", "BACK", "LEFT", "RIGHT", "TOP", "MACRO_DETAIL", "WIREFRAME", "GENERAL"}
+        loc_view = worst_view if worst_view in valid_views else "HERO_3Q"
 
         defects: list[VisualDefect] = []
         if flags.get("prompt_match"):
             defects.append(
                 VisualDefect(
-                    view="HERO_3Q",
+                    view=loc_view,
                     severity="critical",
                     category="silhouette",
-                    description=f"Asset silhouette does not match requested prompt '{spec.prompt}' (p={probs['prompt_match']:.2f}).",
+                    description=(
+                        f"Asset silhouette does not match requested prompt '{spec.prompt}' "
+                        f"(p={probs['prompt_match']:.2f}, delta={disagreement.get('prompt_match', 0.0):.2f})."
+                    ),
                     suggested_fix="Re-generate geometry aligned with the requested subject and silhouette.",
                 )
             )
         if flags.get("orientation"):
             defects.append(
                 VisualDefect(
-                    view="FRONT",
+                    view="FRONT" if loc_view == "GENERAL" else loc_view,
                     severity="critical",
                     category="silhouette",
-                    description=f"Asset is rotated 90 degrees sideways or upside-down instead of upright (p={probs['orientation']:.2f}).",
+                    description=(
+                        f"Asset is rotated 90 degrees sideways or upside-down instead of upright "
+                        f"(p={probs['orientation']:.2f}, delta={disagreement.get('orientation', 0.0):.2f})."
+                    ),
                     suggested_fix="Rotate mesh upright onto canonical Z-up orientation and apply object transforms.",
                 )
             )
         if flags.get("completeness_proportions"):
             defects.append(
                 VisualDefect(
-                    view="LEFT",
+                    view=loc_view,
                     severity="major",
                     category="missing_part",
-                    description=f"Asset shows truncated/missing limbs or severely squashed proportions (p={probs['completeness_proportions']:.2f}).",
+                    description=(
+                        f"Asset shows truncated/missing limbs or severely squashed proportions "
+                        f"(p={probs['completeness_proportions']:.2f}, delta={disagreement.get('completeness_proportions', 0.0):.2f})."
+                    ),
                     suggested_fix="Restore missing geometry or normalize non-uniform axis scaling.",
                 )
             )
         if flags.get("surface_material"):
-            defects.append(
-                VisualDefect(
-                    view="HERO_3Q",
-                    severity="major",
-                    category="surface_artifact",
-                    description=f"Surface shows melted clay blobbing, seam tears, or washed-out material defects (p={probs['surface_material']:.2f}).",
-                    suggested_fix="Refine mesh detail, repair open seams, and re-project clean PBR albedo/roughness.",
+            if surf_kind == "unpainted_monochrome_clay":
+                defects.append(
+                    VisualDefect(
+                        view=loc_view,
+                        severity="major",
+                        category="texture",
+                        description=(
+                            f"Asset is unpainted monochrome clay lacking requested colors/textures "
+                            f"(p={probs['surface_material']:.2f}, kind={surf_kind})."
+                        ),
+                        suggested_fix=(
+                            "Do NOT run cleanup_mesh. Apply painted albedo texture "
+                            "(Hunyuan3D-Paint / projection / build_pbr_material) instead."
+                        ),
+                    )
                 )
-            )
+            elif surf_kind == "glare_or_texture_bleed":
+                defects.append(
+                    VisualDefect(
+                        view=loc_view,
+                        severity="major",
+                        category="texture",
+                        description=(
+                            f"Surface shows harsh specular glare blowout or texture/UV bleed "
+                            f"(p={probs['surface_material']:.2f}, kind={surf_kind})."
+                        ),
+                        suggested_fix="Delight albedo, increase material roughness, and dilate UV island margins.",
+                    )
+                )
+            elif surf_kind == "seam_tear_or_hole":
+                defects.append(
+                    VisualDefect(
+                        view=loc_view,
+                        severity="major",
+                        category="seam_split",
+                        description=(
+                            f"Surface shows visible seam tear or open mesh hole "
+                            f"(p={probs['surface_material']:.2f}, kind={surf_kind})."
+                        ),
+                        suggested_fix="Weld open seam vertices, fill holes, and recalculate outward normals.",
+                    )
+                )
+            else:
+                defects.append(
+                    VisualDefect(
+                        view=loc_view,
+                        severity="major",
+                        category="surface_artifact",
+                        description=(
+                            f"Surface shows melted clay blobbing or crushed low-detail geometry "
+                            f"(p={probs['surface_material']:.2f}, kind={surf_kind})."
+                        ),
+                        suggested_fix="Re-generate at higher octree resolution or refine high-frequency surface detail.",
+                    )
+                )
 
         max_p = max(probs.values()) if probs else 0.0
+        max_dis = max(disagreement.values()) if disagreement else 0.0
         score = int(max(0, min(100, round(100.0 * (1.0 - 0.85 * max_p)))))
         if not defects:
             score = max(score, 85)
         summary = (
-            f"d1-omni-600M v2 audit ({payload.get('infer_ms', 0.0):.0f} ms): "
+            f"d1-omni-600M v2 Jev audit ({payload.get('infer_ms', 0.0):.0f} ms, decision={decision}, "
+            f"worst_view={loc_view}, surf_kind={surf_kind}, max_delta={max_dis:.2f}): "
             f"prompt_mismatch={probs.get('prompt_match', 0.0):.2f}, "
             f"orientation={probs.get('orientation', 0.0):.2f}, "
             f"completeness={probs.get('completeness_proportions', 0.0):.2f}, "
@@ -459,5 +536,5 @@ class VlmReviewer:
             overall_score=score,
             passed=len(defects) == 0,
         )
-        pixel_defects = run_deterministic_pixel_audit(Path(sheet_path))
-        return merge_pixel_defects(critique, pixel_defects)
+        pixel_defects = run_deterministic_pixel_audit(Path(sheet_path), prompt=spec.prompt)
+        return merge_pixel_defects(critique, pixel_defects), decision

@@ -24,6 +24,8 @@ class ModelProfile(BaseModel):
     model: str
     vlm_model: str | None = None
     vlm_mmproj: str | None = None
+    vlm_fallback_model: str | None = None
+    vlm_fallback_mmproj: str | None = None
     supports_vision: bool = True
     ctx_size: int = 4096
     ngl: int = 26
@@ -65,6 +67,9 @@ class HarnessConfig(BaseModel):
     d1_omni_python: Path = Path(r"F:\tmp\siglip2_venv\Scripts\python.exe")
     d1_omni_weights_dir: Path = Path(r"F:\models\d1_omni_600m_somi_v2")
     d1_omni_threshold: float = 0.50
+    d1_omni_tau_low: float = 0.35
+    d1_omni_tau_high: float = 0.72
+    d1_omni_max_disagreement: float = 0.25
     vram_budget_mb: int = 5300
     min_free_vram_llm_mb: int = 4400
     min_free_vram_img23d_mb: int = 4000

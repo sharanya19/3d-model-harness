@@ -42,12 +42,21 @@ def _foreground_mask(rgb: np.ndarray) -> np.ndarray:
     return dist > 14.0
 
 
+_COLOR_KEYWORDS = (
+    "red", "maroon", "blue", "green", "yellow", "gold", "orange", "purple",
+    "pink", "brown", "wood", "wooden", "plaid", "painted", "textured", "skin",
+    "kurta", "blazer", "jacket", "shirt", "uniform", "dress", "camouflage",
+)
+
+
 def run_deterministic_pixel_audit(
     image_path: Path,
     *,
+    prompt: str = "",
     magenta_ratio_threshold: float = 0.015,
     glare_ratio_threshold: float = 0.065,
     uv_flash_edge_threshold: float = 0.012,
+    monochrome_sat_threshold: float = 0.055,
 ) -> list[VisualDefect]:
     """Run deterministic Pillow/NumPy pixel checks on a contact sheet or single render.
 
@@ -139,6 +148,33 @@ def run_deterministic_pixel_audit(
                         f"(sharp white-to-dark edge ratio {flash_ratio:.2%})."
                     ),
                     suggested_fix="Dilate UV texture margins (margin >= 16 px) and fix island border padding before baking.",
+                )
+            )
+
+    # 4. Unpainted monochrome clay check when prompt explicitly requests colored materials
+    prompt_low = prompt.lower()
+    expects_color = any(kw in prompt_low for kw in _COLOR_KEYWORDS)
+    if expects_color and not any(d.category == "texture" for d in defects):
+        rgb_f = body[fg].astype(np.float32) / 255.0
+        cmax = rgb_f.max(axis=-1)
+        cmin = rgb_f.min(axis=-1)
+        sat = np.where(cmax > 1e-4, (cmax - cmin) / np.maximum(cmax, 1e-4), 0.0)
+        mean_sat = float(sat.mean())
+        p95_sat = float(np.quantile(sat, 0.95))
+        if mean_sat < monochrome_sat_threshold and p95_sat < 0.14:
+            defects.append(
+                VisualDefect(
+                    view="GENERAL",
+                    severity="major",
+                    category="texture",
+                    description=(
+                        f"Deterministic pixel audit detected unpainted monochrome clay surface "
+                        f"(mean saturation={mean_sat:.3f}, p95={p95_sat:.3f}) despite color hints in prompt."
+                    ),
+                    suggested_fix=(
+                        "Do NOT run cleanup_mesh (geometry is unaffected). Apply painted albedo texture "
+                        "(Hunyuan3D-Paint / projection / build_pbr_material) to restore requested colors."
+                    ),
                 )
             )
 

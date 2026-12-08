@@ -1462,13 +1462,36 @@ class ProductionPipeline:
                 min_free_vram_mb=profile.min_free_vram_mb,
             ) as lease:
                 if profile.vlm_backend == "d1_omni":
-                    last_critique = await self.vlm_reviewer.critique_renders_d1_omni(
+                    last_critique, jev_decision = await self.vlm_reviewer.critique_renders_d1_omni(
                         spec,
                         sheet_path,
                         d1_omni_python=self.config.d1_omni_python,
                         weights_dir=self.config.d1_omni_weights_dir,
                         threshold=self.config.d1_omni_threshold,
+                        tau_low=self.config.d1_omni_tau_low,
+                        tau_high=self.config.d1_omni_tau_high,
+                        max_disagreement=self.config.d1_omni_max_disagreement,
                     )
+                    # Jev selective abstention: escalate ONLY ambiguous assets to Tier-2 VLM if configured
+                    if jev_decision == "abstain" and profile.vlm_fallback_model:
+                        fallback_profile = profile.model_copy(
+                            update={
+                                "vlm_model": profile.vlm_fallback_model,
+                                "vlm_mmproj": profile.vlm_fallback_mmproj,
+                                "min_free_vram_mb": max(profile.min_free_vram_mb, 2800),
+                            }
+                        )
+                        await self._start_llm_for_profile(fallback_profile, role="vlm")
+                        try:
+                            last_critique = await self.vlm_reviewer.critique_renders(
+                                self.llm_client,
+                                spec,
+                                sheet_path,
+                                current_qa,
+                                uv_layout_path=uv_layout_path,
+                            )
+                        finally:
+                            await self.llm_client.stop_model()
                 else:
                     await self._start_llm_for_profile(profile, role="vlm")
                     try:

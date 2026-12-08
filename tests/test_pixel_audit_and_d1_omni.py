@@ -68,8 +68,19 @@ def test_merge_pixel_defects_updates_score_and_passed(tmp_path: Path) -> None:
     assert "[PixelAudit]" in merged.summary
 
 
+def test_pixel_audit_catches_unpainted_monochrome_clay(tmp_path: Path) -> None:
+    arr = np.full((256, 256, 3), 90, dtype=np.uint8)
+    arr[50:210, 60:200] = (232, 232, 232)
+    defects = run_deterministic_pixel_audit(
+        _save_arr(arr, tmp_path / "clay.png"),
+        prompt="man wearing a maroon cap and dark grey plaid blazer",
+    )
+    assert any(d.category == "texture" and "monochrome clay" in d.description.lower() for d in defects)
+
+
 def test_somi_d1_omni_profile_loads_from_harness_toml() -> None:
     cfg = load_config(Path(r"F:\Ai model harness\harness.toml"))
     prof = cfg.resolve_model_profile("somi_d1_omni")
     assert prof.vlm_backend == "d1_omni"
+    assert prof.vlm_fallback_model is not None
     assert prof.min_free_vram_mb <= 2000
