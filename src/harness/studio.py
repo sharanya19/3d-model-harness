@@ -31,15 +31,20 @@ from harness.llm.vlm import VlmReviewer, stitch_contact_sheet
 from harness.schemas import AssetSpec
 
 PRESETS: dict[str, dict[str, str]] = {
+    "Ultra PBR Colab (Hunyuan3D-2.1 Full PBR + Somi Jev)": {
+        "main_llm": "Qwen2.5-14B-Instruct-AWQ (Colab L4/A100)",
+        "adversarial_reviewer": "somi-d1-omni-600M-v2 (Recommended)",
+        "generator_3d": "hunyuan2_1_pbr (Full PBR, L4/A100)",
+    },
+    "High-VRAM Colab (Hunyuan3D-2.0 Octree 512 + Paint + Somi Jev)": {
+        "main_llm": "Qwen2.5-14B-Instruct-AWQ (Colab L4/A100)",
+        "adversarial_reviewer": "somi-d1-omni-600M-v2 (Recommended)",
+        "generator_3d": "hunyuan2_full_ultra (Octree 512 + Paint, L4/A100)",
+    },
     "Balanced (Hunyuan3D-2mini + Paint + Somi Jev)": {
         "main_llm": "gemma-4-E2B-it-Q4_K_M",
         "adversarial_reviewer": "somi-d1-omni-600M-v2 (Recommended)",
         "generator_3d": "hunyuan2mini_paint (Isolated 2-Step)",
-    },
-    "High-VRAM Colab (Hunyuan3D-2.0 Full + Paint + Somi Jev)": {
-        "main_llm": "Qwen2.5-14B-Instruct-AWQ (Colab L4/A100)",
-        "adversarial_reviewer": "somi-d1-omni-600M-v2 (Recommended)",
-        "generator_3d": "hunyuan2_full_paint (L4/A100)",
     },
     "Fast Smoke (TripoSR + Somi Jev)": {
         "main_llm": "None (Direct Img23D)",
@@ -267,6 +272,80 @@ def setup_studio(
     )
 
 
+def _auto_caption_image(image_path: Path, *, in_colab: bool) -> str | None:
+    """Auto-generate a concise 3D subject prompt from the reference image when PROMPT is left blank.
+
+    1. Tries a local OpenAI-compatible vision server (e.g. llama-server running Gemma-4) if reachable.
+    2. On Colab GPU, falls back to lightweight ungated BLIP captioning (~1s) and immediately frees VRAM.
+    """
+    # 1. Local vision LLM server (e.g. Gemma-4 E2B/E4B via llama-server on :8080)
+    try:
+        import base64
+        import httpx
+
+        b64 = base64.b64encode(image_path.read_bytes()).decode("ascii")
+        resp = httpx.post(
+            "http://127.0.0.1:8080/v1/chat/completions",
+            json={
+                "model": "local",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": (
+                                    "Describe the single 3D subject in this image in one concise phrase "
+                                    "(8-18 words, focusing on subject, clothing/colors, and style; no preamble)."
+                                ),
+                            },
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                        ],
+                    }
+                ],
+                "max_tokens": 40,
+                "temperature": 0.1,
+            },
+            timeout=8.0,
+        )
+        if resp.status_code == 200:
+            text = resp.json()["choices"][0]["message"]["content"].strip().strip('"').strip(".")
+            if text:
+                return text
+    except Exception:
+        pass
+
+    # 2. Lightweight ungated vision captioner on Colab GPU
+    if in_colab and os.environ.get("STUDIO_DRY_RUN", "0").strip() != "1":
+        try:
+            import gc
+            import torch
+            from transformers import BlipForConditionalGeneration, BlipProcessor
+
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            dtype = torch.float16 if device == "cuda" else torch.float32
+            proc = BlipProcessor.from_pretrained("Salesforce/blip-image-captioning-base")
+            model = BlipForConditionalGeneration.from_pretrained(
+                "Salesforce/blip-image-captioning-base", torch_dtype=dtype
+            ).to(device)
+            im = Image.open(image_path).convert("RGB")
+            inputs = proc(images=im, text="a 3d model of", return_tensors="pt").to(device)
+            if dtype == torch.float16 and "pixel_values" in inputs:
+                inputs["pixel_values"] = inputs["pixel_values"].half()
+            with torch.no_grad():
+                out_ids = model.generate(**inputs, max_new_tokens=28)
+            caption = proc.decode(out_ids[0], skip_special_tokens=True).strip()
+            del model, proc, inputs
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            if caption:
+                return caption
+        except Exception as exc:
+            print(f"[Auto-Prompt] Skipped vision captioning ({exc}); using default prompt.")
+    return None
+
+
 def prepare_input(
     ctx: StudioContext,
     *,
@@ -275,6 +354,7 @@ def prepare_input(
     image_url: str = "",
     prompt: str = "",
     asset_type: str = "prop_organic",
+    auto_prompt: bool = True,
 ) -> StudioInput:
     """Resolve input image (upload | local_path | url | sample) and preview it."""
     run_id = datetime.now().strftime("run_%Y%m%d_%H%M%S")
@@ -317,14 +397,22 @@ def prepare_input(
         clean_ref = run_dir / "clean_ref_cutout.png"
         cutout.save(clean_ref)
 
+    resolved_prompt = prompt.strip()
+    if not resolved_prompt and auto_prompt:
+        auto_cap = _auto_caption_image(clean_ref, in_colab=ctx.in_colab)
+        if auto_cap:
+            resolved_prompt = auto_cap
+            print(f"[Auto-Prompt] Vision caption -> '{resolved_prompt}'")
+
     preview = ImageOps.contain(Image.open(clean_ref).convert("RGB"), (360, 360), Image.Resampling.LANCZOS)
     _display_safe(preview)
-    print(f"[Input Ready] {raw_path.name} | prompt='{prompt}'")
+    final_prompt = resolved_prompt or "3D asset reconstructed from reference image"
+    print(f"[Input Ready] {raw_path.name} | prompt='{final_prompt}'")
     return StudioInput(
         run_dir=run_dir,
         raw_photo_path=raw_path,
         clean_ref_path=clean_ref,
-        prompt=prompt.strip() or "3D asset reconstructed from reference image",
+        prompt=final_prompt,
         asset_type=asset_type,
     )
 
@@ -474,8 +562,15 @@ def _remap_dinov2_state_dict(state_dict: dict[str, Any], expected_keys: set[str]
     return remapped
 
 
-def _generate_3d_colab_hunyuan(clean_ref: Path, out_glb: Path, *, full_model: bool, poly_budget: int) -> Path:
-    """Run Hunyuan3D-2.0 Full or 2mini shape generation + Hunyuan3D-Paint PBR texturing on Colab GPU."""
+def _generate_3d_colab_hunyuan(
+    clean_ref: Path,
+    out_glb: Path,
+    *,
+    full_model: bool,
+    poly_budget: int,
+    ultra_octree: bool = False,
+) -> Path:
+    """Run Hunyuan3D-2.0 Full/Ultra or 2mini shape generation + Hunyuan3D-Paint PBR texturing on Colab GPU."""
     import gc
     import torch
 
@@ -499,8 +594,14 @@ def _generate_3d_colab_hunyuan(clean_ref: Path, out_glb: Path, *, full_model: bo
     repo_id = "tencent/Hunyuan3D-2" if full_model else "tencent/Hunyuan3D-2mini"
     subfolder = "hunyuan3d-dit-v2-0" if full_model else "hunyuan3d-dit-v2-mini"
     steps = 50 if full_model else 30
-    octree_res = 384 if (full_model and vram_gb >= 18.0) else 256
-    target_faces = max(int(poly_budget), 25000 if full_model else 15000)
+    if ultra_octree and vram_gb >= 18.0:
+        octree_res = 512
+    elif full_model and vram_gb >= 18.0:
+        octree_res = 384
+    else:
+        octree_res = 256
+    min_faces = 50000 if ultra_octree else (25000 if full_model else 15000)
+    target_faces = max(int(poly_budget), min_faces)
 
     print(f"  -> ShapeGen: {repo_id}/{subfolder} (steps={steps}, octree={octree_res}, VRAM={vram_gb:.1f} GB)")
     _orig_mod_load = torch.nn.Module.load_state_dict
@@ -571,6 +672,178 @@ def _generate_3d_colab_hunyuan(clean_ref: Path, out_glb: Path, *, full_model: bo
     out_glb.parent.mkdir(parents=True, exist_ok=True)
     textured.export(out_glb)
     del paint_pipe, mesh, textured
+    gc.collect()
+    torch.cuda.empty_cache()
+    return out_glb
+
+
+def _generate_3d_colab_hunyuan21_pbr(clean_ref: Path, out_glb: Path, *, poly_budget: int) -> Path:
+    """Run Tencent Hunyuan3D-2.1 (3.3B DiT + Full PBR Albedo/Metallic/Roughness) on Colab L4/A100."""
+    import gc
+    import torch
+
+    hy21_dir = Path("/content/Hunyuan3D-2.1")
+    if not hy21_dir.exists():
+        print("[Setup] Cloning Tencent-Hunyuan/Hunyuan3D-2.1...")
+        _run_cmd(["git", "clone", "--depth", "1", "https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1.git", str(hy21_dir)])
+
+    hy_deps = [
+        ("diffusers", "diffusers"),
+        ("einops", "einops"),
+        ("omegaconf", "omegaconf"),
+        ("pymeshlab", "pymeshlab"),
+        ("pygltflib", "pygltflib"),
+        ("xatlas", "xatlas"),
+        ("cv2", "opencv-python-headless"),
+        ("skimage", "scikit-image"),
+        ("pybind11", "pybind11"),
+        ("ninja", "ninja"),
+        ("realesrgan", "realesrgan"),
+        ("basicsr", "basicsr"),
+    ]
+    missing = [pkg for mod, pkg in hy_deps if importlib.util.find_spec(mod) is None]
+    if missing:
+        print(f"[Setup] Installing Hunyuan3D-2.1 deps: {', '.join(missing)}...")
+        _run_cmd([sys.executable, "-m", "pip", "install", "-q", *missing])
+
+    cr_dir = hy21_dir / "hy3dpaint" / "custom_rasterizer"
+    if importlib.util.find_spec("custom_rasterizer") is None and cr_dir.is_dir():
+        print("[Setup] Building Hunyuan3D-2.1 custom_rasterizer (1-time ~45s)...")
+        _run_cmd([sys.executable, "-m", "pip", "install", "-q", "--no-build-isolation", str(cr_dir)])
+
+    dr_dir = hy21_dir / "hy3dpaint" / "DifferentiableRenderer"
+    if dr_dir.is_dir() and not list(dr_dir.glob("mesh_inpaint_processor*.so")):
+        compile_sh = dr_dir / "compile_mesh_painter.sh"
+        if compile_sh.is_file():
+            print("[Setup] Building Hunyuan3D-2.1 mesh_inpaint_processor (1-time ~15s)...")
+            _run_cmd(["bash", str(compile_sh)], cwd=dr_dir)
+
+    ckpt_dir = hy21_dir / "hy3dpaint" / "ckpt"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    esrgan_pth = ckpt_dir / "RealESRGAN_x4plus.pth"
+    if not esrgan_pth.is_file():
+        print("[Setup] Downloading RealESRGAN_x4plus.pth for Hunyuan3D-2.1 PBR upscaling...")
+        urllib.request.urlretrieve(
+            "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+            esrgan_pth,
+        )
+
+    for sub in (hy21_dir / "hy3dshape", hy21_dir / "hy3dpaint", hy21_dir):
+        if str(sub) not in sys.path:
+            sys.path.insert(0, str(sub))
+    importlib.invalidate_caches()
+
+    try:
+        from torchvision_fix import apply_fix
+
+        apply_fix()
+    except Exception:
+        pass
+
+    from hy3dshape.pipelines import Hunyuan3DDiTFlowMatchingPipeline
+    from textureGenPipeline import Hunyuan3DPaintConfig, Hunyuan3DPaintPipeline
+
+    rgba_img = Image.open(clean_ref).convert("RGBA")
+    untextured_glb = out_glb.parent / "_hy21_untextured.glb"
+
+    _orig_mod_load = torch.nn.Module.load_state_dict
+
+    def _compat_mod_load(self: Any, state_dict: dict[str, Any], strict: bool = True, assign: bool = False) -> Any:
+        if self.__class__.__name__ == "SingleImageEncoder":
+            state_dict = _remap_dinov2_state_dict(state_dict, set(self.state_dict().keys()))
+        return _orig_mod_load(self, state_dict, strict=strict, assign=assign)
+
+    torch.nn.Module.load_state_dict = _compat_mod_load  # type: ignore[method-assign]
+    try:
+        print("  -> ShapeGen (Hunyuan3D-2.1 3.3B DiT)...")
+        shape_pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained("tencent/Hunyuan3D-2.1")
+    finally:
+        torch.nn.Module.load_state_dict = _orig_mod_load  # type: ignore[method-assign]
+
+    mesh = shape_pipe(image=rgba_img)[0]
+    mesh.export(untextured_glb)
+    del shape_pipe, mesh
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    print("  -> PBR TexGen (Hunyuan3D-2.1 Albedo + Metallic + Roughness)...")
+    prev_cwd = os.getcwd()
+    os.chdir(hy21_dir)
+    try:
+        conf = Hunyuan3DPaintConfig(6, 512)
+        conf.realesrgan_ckpt_path = str(esrgan_pth)
+        conf.multiview_cfg_path = str(hy21_dir / "hy3dpaint" / "cfgs" / "hunyuan-paint-pbr.yaml")
+        conf.custom_pipeline = str(hy21_dir / "hy3dpaint" / "hunyuanpaintpbr")
+        paint_pipe = Hunyuan3DPaintPipeline(conf)
+        out_glb.parent.mkdir(parents=True, exist_ok=True)
+        paint_pipe(
+            mesh_path=str(untextured_glb),
+            image_path=str(clean_ref),
+            output_mesh_path=str(out_glb),
+        )
+    finally:
+        os.chdir(prev_cwd)
+
+    del paint_pipe
+    gc.collect()
+    torch.cuda.empty_cache()
+    return out_glb
+
+
+def _generate_3d_colab_trellis(clean_ref: Path, out_glb: Path, *, poly_budget: int) -> Path:
+    """Run Microsoft TRELLIS (microsoft/TRELLIS-image-large) SLAT + PBR GLB baking on Colab L4/A100."""
+    import gc
+    import torch
+
+    os.environ.setdefault("SPCONV_ALGO", "native")
+    os.environ.setdefault("ATTN_BACKEND", "sdpa")
+    tr_dir = Path("/content/TRELLIS")
+    if not tr_dir.exists():
+        print("[Setup] Cloning microsoft/TRELLIS...")
+        _run_cmd(["git", "clone", "--recurse-submodules", "--depth", "1", "https://github.com/microsoft/TRELLIS.git", str(tr_dir)])
+        _run_cmd(
+            [
+                sys.executable,
+                "-m",
+                "pip",
+                "install",
+                "-q",
+                "easydict",
+                "imageio",
+                "imageio-ffmpeg",
+                "plyfile",
+                "utils3d",
+                "xatlas",
+                "pyvista",
+                "pymeshfix",
+                "igraph",
+                "spconv-cu120",
+            ],
+            check=False,
+        )
+    if str(tr_dir) not in sys.path:
+        sys.path.insert(0, str(tr_dir))
+    importlib.invalidate_caches()
+
+    from trellis.pipelines import TrellisImageTo3DPipeline
+    from trellis.utils import postprocessing_utils
+
+    print("  -> Running microsoft/TRELLIS-image-large...")
+    pipe = TrellisImageTo3DPipeline.from_pretrained("microsoft/TRELLIS-image-large")
+    pipe.cuda()
+    img = Image.open(clean_ref).convert("RGBA")
+    outputs = pipe.run(img, seed=1)
+    simplify = 0.90 if poly_budget >= 40000 else 0.95
+    glb = postprocessing_utils.to_glb(
+        outputs["gaussian"][0],
+        outputs["mesh"][0],
+        simplify=simplify,
+        texture_size=1024,
+        fill_holes=True,
+    )
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    glb.export(str(out_glb))
+    del pipe, outputs, glb
     gc.collect()
     torch.cuda.empty_cache()
     return out_glb
@@ -713,15 +986,27 @@ def run_studio(ctx: StudioContext, inp: StudioInput) -> StudioResult:
         if "triposr" in gen_choice:
             print("[1/3] Generating 3D mesh on Colab GPU (TripoSR)...")
             _generate_3d_colab_triposr(clean_ref, raw_glb)
+        elif "hunyuan2_1" in gen_choice:
+            print("[1/3] Generating 3D mesh on Colab GPU (Hunyuan3D-2.1 Full PBR)...")
+            _generate_3d_colab_hunyuan21_pbr(clean_ref, raw_glb, poly_budget=ctx.cfg["poly_budget"])
+        elif "trellis" in gen_choice:
+            print("[1/3] Generating 3D mesh on Colab GPU (Microsoft TRELLIS PBR)...")
+            _generate_3d_colab_trellis(clean_ref, raw_glb, poly_budget=ctx.cfg["poly_budget"])
         else:
-            use_full = "hunyuan2_full" in gen_choice
-            label = "Hunyuan3D-2.0 Full + Paint" if use_full else "Hunyuan3D-2mini + Paint"
+            use_ultra = "ultra" in gen_choice
+            use_full = use_ultra or ("hunyuan2_full" in gen_choice)
+            label = (
+                "Hunyuan3D-2.0 Ultra (Octree 512 + Paint)"
+                if use_ultra
+                else ("Hunyuan3D-2.0 Full + Paint" if use_full else "Hunyuan3D-2mini + Paint")
+            )
             print(f"[1/3] Generating 3D mesh on Colab GPU ({label})...")
             _generate_3d_colab_hunyuan(
                 clean_ref,
                 raw_glb,
                 full_model=use_full,
                 poly_budget=ctx.cfg["poly_budget"],
+                ultra_octree=use_ultra,
             )
 
     # 2. Render & Stage-5 Adversarial Review Loop (max 3)

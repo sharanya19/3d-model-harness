@@ -78,7 +78,7 @@ def test_remap_triposr_vit_state_dict_for_transformers_v5() -> None:
 
 
 def test_presets_cover_minimal_three_model_setup() -> None:
-    assert len(PRESETS) == 3
+    assert len(PRESETS) == 4
     for name, cfg in PRESETS.items():
         assert "main_llm" in cfg and "adversarial_reviewer" in cfg and "generator_3d" in cfg, name
 

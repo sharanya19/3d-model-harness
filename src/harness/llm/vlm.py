@@ -433,6 +433,22 @@ class VlmReviewer:
         valid_views = {"HERO_3Q", "FRONT", "BACK", "LEFT", "RIGHT", "TOP", "MACRO_DETAIL", "WIREFRAME", "GENERAL"}
         loc_view = worst_view if worst_view in valid_views else "HERO_3Q"
 
+        is_generic_img23d_prompt = (
+            ref_image_path is not None
+            and spec.prompt.strip().lower() in {"", "3d asset reconstructed from reference image"}
+        )
+        if is_generic_img23d_prompt and flags.get("prompt_match"):
+            # When the user left PROMPT blank on Img23D, defer subject match to RefFaithfulness
+            # instead of penalizing ArtDirector on the generic placeholder string.
+            flags = dict(flags)
+            flags["prompt_match"] = False
+            probs = dict(probs)
+            probs["prompt_match"] = 0.0
+            disagreement = dict(disagreement)
+            disagreement["prompt_match"] = 0.0
+            if not any(flags.values()) and max(probs.values(), default=0.0) < tau_low and max(disagreement.values(), default=0.0) < max_disagreement:
+                decision = "pass"
+
         defects: list[VisualDefect] = []
         if flags.get("prompt_match"):
             defects.append(
