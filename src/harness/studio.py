@@ -583,7 +583,18 @@ def _remap_dinov2_state_dict(state_dict: dict[str, Any], expected_keys: set[str]
 
 @contextmanager
 def _patched_hunyuan_paint_loaders(diffusion_pipeline_cls: Any, torch_mod: Any) -> Any:
-    """Temporarily inject trust_remote_code=True for custom_pipeline and .bin->.safetensors fallback."""
+    """Temporarily inject trust_remote_code=True for custom_pipeline, .bin->.safetensors fallback,
+    trimesh 4.5+ simplify_quadric_decimation compat, and clean diffusers_modules/local cache
+    so switching between Hunyuan3D-2.0 and Hunyuan3D-2.1 never mixes custom pipeline modules."""
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        stale_local = Path(hf_home) / "modules" / "diffusers_modules" / "local"
+        if stale_local.exists():
+            shutil.rmtree(stale_local, ignore_errors=True)
+    for mod_name in [k for k in sys.modules if k == "diffusers_modules.local" or k.startswith("diffusers_modules.local.")]:
+        sys.modules.pop(mod_name, None)
+    importlib.invalidate_caches()
+
     _orig_fp = diffusion_pipeline_cls.from_pretrained.__func__
 
     @classmethod
