@@ -29,8 +29,8 @@ from PIL import Image
 from harness.schemas import VisualDefect
 
 DEFAULT_SIGLIP2_PYTHON = Path(r"F:\tmp\siglip2_venv\Scripts\python.exe")
-DEFAULT_HF_CACHE_DIR = Path(r"F:\tmp\hf_cache")
-_SIGLIP2_CACHE_DIRNAME = "models--google--siglip2-large-patch16-512"
+DEFAULT_HF_CACHE_DIR = Path(os.environ.get("HF_HOME", r"F:\tmp\hf_cache"))
+_SIGLIP2_CACHE_DIRNAME = "models--LiquidAI--d1-omni-600M"
 
 
 @dataclass
@@ -400,7 +400,7 @@ def evaluate_reference_faithfulness(
 
     # 3. SigLIP2 Cosine Similarity (offline, graceful skip if python/cache missing)
     py_path = Path(siglip2_python) if siglip2_python is not None else DEFAULT_SIGLIP2_PYTHON
-    cache_path = Path(hf_cache_dir) if hf_cache_dir is not None else DEFAULT_HF_CACHE_DIR
+    cache_path = Path(hf_cache_dir) if hf_cache_dir is not None else Path(os.environ.get("HF_HOME", str(DEFAULT_HF_CACHE_DIR)))
     sim_front, sim_hero, sim_back, skip_reason = _run_siglip2_ref_score(
         ref_path,
         front_path=front_path,
