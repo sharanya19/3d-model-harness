@@ -59,6 +59,9 @@ class RunManifest(BaseModel):
     step_counter: int = 0
     best_qa_score: float | None = None
     best_blend_path: str | None = None
+    best_visual_blend_path: str | None = None
+    best_visual_score: float | None = None
+    failed_gates: list[str] = Field(default_factory=list)
     latest_blend_path: str | None = None
     exports: dict[str, str] = Field(default_factory=dict)
     steps: list[StepRecord] = Field(default_factory=list)
@@ -187,6 +190,12 @@ class RunStore:
         if self.manifest.best_blend_path is None:
             return None
         return Path(self.manifest.best_blend_path)
+
+    @property
+    def best_visual_blend_path(self) -> Path | None:
+        if self.manifest.best_visual_blend_path is None:
+            return None
+        return Path(self.manifest.best_visual_blend_path)
 
     @property
     def latest_blend_path(self) -> Path | None:
@@ -334,6 +343,38 @@ class RunStore:
         self.save_manifest()
         return improved
 
+    def record_visual_checkpoint(
+        self,
+        blend_path: Path | str,
+        score: float,
+        passed: bool,
+        failed_gates: list[str] | None = None,
+    ) -> bool:
+        """Record a Stage-5 visual QA checkpoint and track ``best_visual_blend_path``.
+
+        Returns ``True`` and updates ``best_visual_blend_path`` / ``best_visual_score``
+        when ``score`` improves on the previous visual best (or is the first visual
+        checkpoint, or achieves a strict pass at >= previous best score).
+        """
+        path_str = str(Path(blend_path))
+        self.manifest.latest_blend_path = path_str
+        clean_gates = list(
+            dict.fromkeys(str(g).strip() for g in (failed_gates or []) if str(g).strip())
+        )
+        self.manifest.failed_gates = [] if (passed and not clean_gates) else clean_gates
+
+        prev_score = self.manifest.best_visual_score
+        improved = (
+            prev_score is None
+            or float(score) > prev_score
+            or (passed and float(score) >= prev_score)
+        )
+        if improved:
+            self.manifest.best_visual_score = float(score)
+            self.manifest.best_visual_blend_path = path_str
+        self.save_manifest()
+        return improved
+
     def append_turn(self, turn: ConversationTurn) -> ConversationTurn:
         """Append a ``ConversationTurn`` to ``conversations/<run_id>/history.jsonl``."""
         self.conversations_dir.mkdir(parents=True, exist_ok=True)
@@ -370,6 +411,13 @@ class RunStore:
             f"- **Current Stage:** `{self.manifest.current_stage}`",
             f"- **Best QA Score:** `{self.manifest.best_qa_score}`",
         ]
+        if self.manifest.best_visual_score is not None:
+            lines.append(f"- **Best Visual Score:** `{self.manifest.best_visual_score}`")
+        if self.manifest.failed_gates:
+            lines.append(
+                "- **Failed Gates:** "
+                + ", ".join(f"`{g}`" for g in self.manifest.failed_gates)
+            )
         if self.spec is not None:
             lines.append(
                 f"- **Asset:** `{self.spec.name}` ({self.spec.pipeline_route}, `{self.spec.target_engine}`)"
@@ -417,6 +465,7 @@ class RunStore:
         status: RunStatus = "completed",
         exports: dict[str, str] | None = None,
         error: str | None = None,
+        failed_gates: list[str] | None = None,
     ) -> Path:
         """Finalize run status and exported asset paths."""
         self.manifest.status = status
@@ -424,4 +473,8 @@ class RunStore:
             self.manifest.exports.update(exports)
         if error is not None:
             self.manifest.error = error
+        if failed_gates is not None:
+            self.manifest.failed_gates = list(
+                dict.fromkeys(str(g).strip() for g in failed_gates if str(g).strip())
+            )
         return self.save_manifest()

@@ -14,7 +14,12 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from harness.llm.client import LocalLlmClient
-from harness.llm.pixel_audit import merge_pixel_defects, run_deterministic_pixel_audit
+from harness.llm.pixel_audit import (
+    merge_pixel_defects,
+    run_deterministic_pixel_audit,
+    run_deterministic_pixel_audit_views,
+)
+from harness.llm.ref_faithfulness import evaluate_reference_faithfulness
 from harness.schemas import AssetSpec, QaReport, VisualCritique, VisualDefect
 
 MAX_CONTACT_SHEET_WIDTH = 1344
@@ -361,12 +366,15 @@ class VlmReviewer:
         threshold: float = 0.50,
         tau_low: float = 0.35,
         tau_high: float = 0.72,
-        max_disagreement: float = 0.25,
+        max_disagreement: float = 0.20,
+        view_paths: dict[str, Path] | None = None,
+        ref_image_path: Path | None = None,
     ) -> tuple[VisualCritique, str]:
-        """Run Jev-style single-pass d1-omni-600M v2 (~0.40s) + deterministic pixel checks.
+        """Run Jev-style 1-image d1-omni-600M v2 + per-tile pixel audit + reference faithfulness.
 
         Returns ``(VisualCritique, decision)`` where ``decision`` is one of
-        ``"pass"``, ``"fail"``, or ``"abstain"`` (triggering optional Tier-2 VLM escalation).
+        ``"pass"``, ``"fail"``, or ``"abstain"``. Enforces the strict pass gate:
+        ``passed = (decision == "pass") and (not pixel_defects) and (not ref_defects)``.
         """
         cli_script = (
             Path(__file__).resolve().parents[3]
@@ -519,8 +527,11 @@ class VlmReviewer:
         max_p = max(probs.values()) if probs else 0.0
         max_dis = max(disagreement.values()) if disagreement else 0.0
         score = int(max(0, min(100, round(100.0 * (1.0 - 0.85 * max_p)))))
-        if not defects:
+        if decision == "pass" and not defects:
             score = max(score, 85)
+        elif decision == "abstain":
+            score = min(score, 69)
+
         summary = (
             f"Jev Multi-Persona Adversarial Review ({payload.get('infer_ms', 0.0):.0f} ms, "
             f"decision={decision}, worst_view={loc_view}, surf_kind={surf_kind}, max_delta={max_dis:.2f}) | "
@@ -529,12 +540,80 @@ class VlmReviewer:
             f"[Modeler:completeness={probs.get('completeness_proportions', 0.0):.2f}] "
             f"[LookDev:surface={probs.get('surface_material', 0.0):.2f}]."
         )
-        critique = VisualCritique(
+
+        # Per-tile deterministic pixel audit when raw view tiles are provided
+        if view_paths:
+            pixel_defects = run_deterministic_pixel_audit_views(view_paths, prompt=spec.prompt)
+        else:
+            pixel_defects = run_deterministic_pixel_audit(Path(sheet_path), prompt=spec.prompt)
+
+        # Deterministic + SigLIP2 reference faithfulness when ref_image_path & view_paths are provided
+        ref_defects: list[VisualDefect] = []
+        ref_summary_suffix = ""
+        if ref_image_path is not None and view_paths:
+            ref_report = await asyncio.to_thread(
+                evaluate_reference_faithfulness,
+                Path(ref_image_path),
+                view_paths,
+                siglip2_python=d1_omni_python,
+            )
+            ref_defects = list(ref_report.defects)
+            ref_summary_suffix = (
+                f" [RefFaithfulness: passed={ref_report.passed}, "
+                f"mask_iou={ref_report.mask_iou}, lab_emd={ref_report.lab_emd}, "
+                f"max_band_de={ref_report.max_band_de}, "
+                f"sim_front={ref_report.sim_front}, sim_hero={ref_report.sim_hero}, "
+                f"sim_back={ref_report.sim_back}]"
+            )
+
+        base_critique = VisualCritique(
             schema_version="1.0",
-            summary=summary,
+            summary=summary + ref_summary_suffix,
             defects=defects,
             overall_score=score,
-            passed=len(defects) == 0,
+            passed=(decision == "pass"),
         )
-        pixel_defects = run_deterministic_pixel_audit(Path(sheet_path), prompt=spec.prompt)
-        return merge_pixel_defects(critique, pixel_defects), decision
+        merged = merge_pixel_defects(base_critique, pixel_defects)
+
+        if ref_defects:
+            penalty_by_sev = {"critical": 35, "major": 20, "minor": 8}
+            existing_cats = {d.category for d in merged.defects}
+            merged_defects = list(merged.defects)
+            added_ref: list[VisualDefect] = []
+            for d in ref_defects:
+                if d.category not in existing_cats:
+                    merged_defects.append(d)
+                    added_ref.append(d)
+                    existing_cats.add(d.category)
+            ref_penalty = sum(penalty_by_sev.get(d.severity, 15) for d in added_ref)
+            new_score = max(0, min(100, merged.overall_score - ref_penalty))
+            extra_ref = " ".join(d.description for d in added_ref)
+            new_summary = (
+                f"{merged.summary} [RefDefects] {extra_ref}".strip()
+                if extra_ref
+                else merged.summary
+            )
+            merged = VisualCritique(
+                schema_version=merged.schema_version,
+                summary=new_summary,
+                defects=merged_defects,
+                overall_score=new_score,
+                passed=False,
+            )
+
+        # STRICT PASS GATE: unresolved "abstain" or any pixel/ref defect is ALWAYS passed=False
+        strict_passed = (
+            (decision == "pass")
+            and (not pixel_defects)
+            and (not ref_defects)
+        )
+        if merged.passed != strict_passed:
+            merged = VisualCritique(
+                schema_version=merged.schema_version,
+                summary=merged.summary,
+                defects=merged.defects,
+                overall_score=merged.overall_score,
+                passed=strict_passed,
+            )
+
+        return merged, decision

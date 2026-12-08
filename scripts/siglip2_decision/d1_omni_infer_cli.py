@@ -41,7 +41,7 @@ DEFAULT_WEIGHTS_DIR = Path(r"F:\models\d1_omni_600m_somi_v2")
 
 
 def build_jev_questions(prompt: str) -> dict[str, dict[str, Any]]:
-    """Build 10-question single-pass Decision Index: 4 v0 + 4 v1 paraphrase + 2 choice localizers."""
+    """Build 10-question single-pass Decision Index strictly in-distribution on 1 contact sheet."""
     q_v0 = base.build_questions(prompt, variant=0)
     q_v1 = base.build_questions(prompt, variant=1)
     combined: dict[str, dict[str, Any]] = {}
@@ -122,7 +122,7 @@ def main() -> None:
     parser.add_argument("--threshold", type=float, default=0.50)
     parser.add_argument("--tau-low", type=float, default=0.35)
     parser.add_argument("--tau-high", type=float, default=0.72)
-    parser.add_argument("--max-disagreement", type=float, default=0.25)
+    parser.add_argument("--max-disagreement", type=float, default=0.20)
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -131,23 +131,26 @@ def main() -> None:
     load_ms = (time.perf_counter() - t_load0) * 1000.0
 
     img = Image.open(args.image).convert("RGB")
-    questions = build_jev_questions(args.prompt)
+    images = [img]
     state = f"3D asset multi-view contact sheet. Requested prompt: {args.prompt}"
+
+    questions = build_jev_questions(args.prompt)
+    eval_keys = list(base.QUESTION_KEYS)
 
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     t0 = time.perf_counter()
-    out = model.system_one(state, questions, images=[img])
+    out = model.system_one(state, questions, images=images)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     infer_ms = (time.perf_counter() - t0) * 1000.0
 
     ans = out["answers"]
-    probs_v0 = {k: round(float(ans[f"v0_{k}"]["noul"]), 4) for k in base.QUESTION_KEYS}
-    probs_v1 = {k: round(float(ans[f"v1_{k}"]["noul"]), 4) for k in base.QUESTION_KEYS}
-    probs = {k: round(0.5 * (probs_v0[k] + probs_v1[k]), 4) for k in base.QUESTION_KEYS}
-    disagreement = {k: round(abs(probs_v0[k] - probs_v1[k]), 4) for k in base.QUESTION_KEYS}
-    flags = {k: bool(probs[k] >= args.threshold) for k in base.QUESTION_KEYS}
+    probs_v0 = {k: round(float(ans[f"v0_{k}"]["noul"]), 4) for k in eval_keys}
+    probs_v1 = {k: round(float(ans[f"v1_{k}"]["noul"]), 4) for k in eval_keys}
+    probs = {k: round(0.5 * (probs_v0[k] + probs_v1[k]), 4) for k in eval_keys}
+    disagreement = {k: round(abs(probs_v0[k] - probs_v1[k]), 4) for k in eval_keys}
+    flags = {k: bool(probs[k] >= args.threshold) for k in eval_keys}
 
     max_p = max(probs.values())
     max_dis = max(disagreement.values())

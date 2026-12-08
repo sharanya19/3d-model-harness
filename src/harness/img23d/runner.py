@@ -7,6 +7,7 @@ from contextlib import suppress
 import json
 import os
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
@@ -36,10 +37,13 @@ class Img23dResult(BaseModel):
     mesh_path: Path
     texture_paths: list[Path] = Field(default_factory=list)
     cutout_path: Path | None = None
+    clean_ref_path: Path | None = None
     backend: str
     elapsed_s: float
     peak_vram_mb: float = 0.0
     warnings: list[str] = Field(default_factory=list)
+    paint_failed: bool = False
+    paint_error: str | None = None
 
 
 def parse_img23d_result(stdout_text: str) -> Img23dResult:
@@ -143,6 +147,43 @@ class Img23dRunner:
             str(self.config.img23d_repo_root),
         ]
 
+    def build_paint_command(
+        self,
+        image_path: Path,
+        base_mesh_path: Path,
+        out_dir: Path,
+        *,
+        remove_bg: bool = True,
+        texture_size: int = 1024,
+        delight: bool = False,
+        profile: int = 4,
+    ) -> list[str]:
+        """Build the CLI argument list for an isolated ``--paint-only`` subprocess."""
+        cmd = [
+            str(self.config.img23d_python),
+            str(self.worker_script),
+            "--image",
+            str(image_path),
+            "--out-dir",
+            str(out_dir),
+            "--backend",
+            "hunyuan2mini_paint",
+            "--paint-only",
+            "--base-mesh",
+            str(base_mesh_path),
+            "--remove-bg" if remove_bg else "--no-remove-bg",
+            "--no-delight",
+            "--texture-size",
+            str(texture_size),
+            "--profile",
+            str(profile),
+            "--repo-root",
+            str(self.config.img23d_repo_root),
+        ]
+        if delight:
+            cmd.append("--gpu-delight")
+        return cmd
+
     def build_env(self) -> dict[str, str]:
         """Build an isolated environment forcing caches/temps onto F:\\ instead of C:\\."""
         repo_root = Path(self.config.img23d_repo_root)
@@ -174,35 +215,14 @@ class Img23dRunner:
         )
         return env
 
-    async def generate(
+    async def _run_subprocess(
         self,
-        image_path: Path,
-        out_dir: Path,
-        backend: str = "hunyuan2mini_paint",
-        remove_bg: bool = True,
-        delight: bool = False,
-        bare_first: bool = True,
-        stylize_input: str = "none",
-        octree_res: int = 256,
-        seed: int = 42,
-        timeout_s: float = 600.0,
+        cmd: list[str],
+        *,
+        backend_label: str,
+        timeout_s: float,
     ) -> Img23dResult:
-        """Spawn the one-shot worker inside a Win32 Job Object and return its result."""
-        image_path = Path(image_path)
-        out_dir = Path(out_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-
-        cmd = self.build_command(
-            image_path,
-            out_dir,
-            backend=backend,
-            remove_bg=remove_bg,
-            delight=delight,
-            bare_first=bare_first,
-            stylize_input=stylize_input,
-            octree_res=octree_res,
-            seed=seed,
-        )
+        """Execute a single worker command inside a Win32 Job Object and parse its result."""
         env = self.build_env()
         repo_root = Path(self.config.img23d_repo_root)
         cwd = str(repo_root) if repo_root.is_dir() else None
@@ -233,7 +253,7 @@ class Img23dRunner:
             except asyncio.TimeoutError as exc:
                 await _terminate_process(proc)
                 raise Img23dError(
-                    f"Image-to-3D worker timed out after {timeout_s:.1f}s (backend={backend})."
+                    f"Image-to-3D worker timed out after {timeout_s:.1f}s (backend={backend_label})."
                 ) from exc
             except asyncio.CancelledError:
                 await _terminate_process(proc)
@@ -253,6 +273,151 @@ class Img23dRunner:
             if proc is not None and proc.returncode is None:
                 await _terminate_process(proc)
             job.close()
+
+    async def paint_mesh(
+        self,
+        image_path: Path,
+        base_mesh_path: Path,
+        out_dir: Path,
+        *,
+        texture_size: int = 1024,
+        delight: bool = False,
+        remove_bg: bool = True,
+        timeout_s: float = 600.0,
+    ) -> Img23dResult:
+        """Run isolated Hunyuan3D-Paint on an existing base mesh in a clean OS subprocess."""
+        image_path = Path(image_path)
+        base_mesh_path = Path(base_mesh_path)
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = self.build_paint_command(
+            image_path,
+            base_mesh_path,
+            out_dir,
+            remove_bg=remove_bg,
+            texture_size=texture_size,
+            delight=delight,
+        )
+        return await self._run_subprocess(
+            cmd,
+            backend_label="hunyuan2mini_paint(paint-only)",
+            timeout_s=timeout_s,
+        )
+
+    async def generate(
+        self,
+        image_path: Path,
+        out_dir: Path,
+        backend: str = "hunyuan2mini_paint",
+        remove_bg: bool = True,
+        delight: bool = False,
+        bare_first: bool = True,
+        stylize_input: str = "none",
+        octree_res: int = 256,
+        seed: int = 42,
+        timeout_s: float = 600.0,
+    ) -> Img23dResult:
+        """Spawn the one-shot worker inside a Win32 Job Object and return its result.
+
+        When ``backend == "hunyuan2mini_paint"`` and ``not bare_first``, runs two
+        sequential OS subprocesses: first ``hunyuan2mini`` (which exits cleanly so
+        Windows releases pagefile commit charge and pinned memory), then
+        ``--paint-only --base-mesh <base_glb>`` in a fresh process.
+        """
+        image_path = Path(image_path)
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        if backend == "hunyuan2mini_paint" and not bare_first:
+            t_start = time.monotonic()
+            shape_cmd = self.build_command(
+                image_path,
+                out_dir,
+                backend="hunyuan2mini",
+                remove_bg=remove_bg,
+                delight=delight,
+                bare_first=True,
+                stylize_input=stylize_input,
+                octree_res=octree_res,
+                seed=seed,
+            )
+            shape_res = await self._run_subprocess(
+                shape_cmd,
+                backend_label="hunyuan2mini",
+                timeout_s=timeout_s,
+            )
+
+            elapsed = time.monotonic() - t_start
+            remaining_s = max(1.0, timeout_s - elapsed)
+
+            paint_image = (
+                shape_res.cutout_path
+                if shape_res.cutout_path is not None and shape_res.cutout_path.is_file()
+                else image_path
+            )
+            paint_remove_bg = False if paint_image == shape_res.cutout_path else remove_bg
+
+            try:
+                paint_res = await self.paint_mesh(
+                    paint_image,
+                    shape_res.mesh_path,
+                    out_dir,
+                    texture_size=1024,
+                    delight=False,
+                    remove_bg=paint_remove_bg,
+                    timeout_s=remaining_s,
+                )
+            except Img23dError as exc:
+                if "timed out" in str(exc):
+                    raise
+                return Img23dResult(
+                    schema_version=shape_res.schema_version,
+                    mesh_path=shape_res.mesh_path,
+                    texture_paths=shape_res.texture_paths,
+                    cutout_path=shape_res.cutout_path,
+                    clean_ref_path=shape_res.clean_ref_path,
+                    backend="hunyuan2mini_paint",
+                    elapsed_s=round(shape_res.elapsed_s, 3),
+                    peak_vram_mb=shape_res.peak_vram_mb,
+                    warnings=[
+                        *shape_res.warnings,
+                        f"Hunyuan3D-Paint subprocess failed ({exc}); returning untextured base mesh.",
+                    ],
+                    paint_failed=True,
+                    paint_error=str(exc),
+                )
+
+            return Img23dResult(
+                schema_version=paint_res.schema_version,
+                mesh_path=paint_res.mesh_path,
+                texture_paths=paint_res.texture_paths,
+                cutout_path=shape_res.cutout_path or paint_res.cutout_path,
+                clean_ref_path=shape_res.clean_ref_path or paint_res.clean_ref_path,
+                backend="hunyuan2mini_paint",
+                elapsed_s=round(shape_res.elapsed_s + paint_res.elapsed_s, 3),
+                peak_vram_mb=max(shape_res.peak_vram_mb, paint_res.peak_vram_mb),
+                warnings=[*shape_res.warnings, *paint_res.warnings],
+                paint_failed=paint_res.paint_failed,
+                paint_error=paint_res.paint_error,
+            )
+
+        cmd = self.build_command(
+            image_path,
+            out_dir,
+            backend=backend,
+            remove_bg=remove_bg,
+            delight=delight,
+            bare_first=bare_first,
+            stylize_input=stylize_input,
+            octree_res=octree_res,
+            seed=seed,
+        )
+        return await self._run_subprocess(
+            cmd,
+            backend_label=backend,
+            timeout_s=timeout_s,
+        )
 
     async def generate_from_request(
         self,

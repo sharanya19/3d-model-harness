@@ -199,6 +199,102 @@ def _pick_primary_mesh_names(
     return lowpoly, highpoly
 
 
+_SEVERITY_RANK: dict[str, int] = {"critical": 0, "major": 1, "minor": 2}
+
+
+def _classify_visual_defect(defect: Any) -> tuple[str, str] | None:
+    """Map a VisualDefect to ``(gate_tag, deterministic_tool_name)`` if routable."""
+    cat = str(getattr(defect, "category", "") or "").strip().lower()
+    desc = str(getattr(defect, "description", "") or "").strip().lower()
+
+    if (
+        cat in {"unpainted_monochrome_clay", "color_palette_or_alignment", "missing_material"}
+        or any(
+            kw in desc
+            for kw in (
+                "unpainted_monochrome_clay",
+                "monochrome clay",
+                "color_palette_or_alignment",
+                "missing_material",
+                "missing/unmapped magenta",
+                "magenta material",
+                "unpainted",
+                "color palette",
+                "lab emd",
+            )
+        )
+    ):
+        tag = (
+            cat
+            if cat in {"unpainted_monochrome_clay", "color_palette_or_alignment", "missing_material"}
+            else (
+                "missing_material"
+                if ("magenta" in desc or "missing_material" in desc)
+                else (
+                    "color_palette_or_alignment"
+                    if ("color_palette" in desc or "color palette" in desc or "lab emd" in desc)
+                    else "unpainted_monochrome_clay"
+                )
+            )
+        )
+        return tag, "repaint_hunyuan_isolated"
+
+    if cat == "orientation" or any(
+        kw in desc
+        for kw in ("rotated 90", "upside-down", "upside down", "facing backwards", "orientation")
+    ):
+        return "orientation", "reorient_canonical"
+
+    if (
+        cat in {"glare_or_texture_bleed", "uv_bleed", "glare_blowout", "uv_border_flash"}
+        or any(
+            kw in desc
+            for kw in (
+                "glare_or_texture_bleed",
+                "glare blowout",
+                "specular glare",
+                "uv_bleed",
+                "uv border bleed",
+                "uv border flash",
+                "texture/uv bleed",
+            )
+        )
+    ):
+        tag = "uv_bleed" if ("uv" in cat or "uv" in desc) else "glare_or_texture_bleed"
+        return tag, "delight_and_dilate_uv"
+
+    if cat in {"seam_tear_or_hole", "seam_split"} or any(
+        kw in desc for kw in ("seam_tear_or_hole", "seam tear", "open mesh hole")
+    ):
+        return "seam_tear_or_hole", "cleanup_mesh"
+
+    return None
+
+
+def _extract_failed_gates(
+    critique: VisualCritique | None,
+    *,
+    jev_decision: str | None = None,
+) -> list[str]:
+    """Extract canonical failed-gate tags from a failing VisualCritique."""
+    if critique is None:
+        return ["visual_qa_missing"]
+    if critique.passed:
+        return []
+    gates: list[str] = []
+    if jev_decision == "abstain":
+        gates.append("d1_omni_abstain")
+    for defect in critique.defects:
+        classified = _classify_visual_defect(defect)
+        if classified is not None:
+            gates.append(classified[0])
+        elif getattr(defect, "category", None):
+            gates.append(str(defect.category).strip().lower())
+    if not gates:
+        gates.append("visual_qa_failed")
+    return list(dict.fromkeys(gates))
+
+
 class ProductionPipeline:
     """Orchestrates the 6-stage 3D production FSM with strictly sequential GPU leases."""
 
@@ -322,7 +418,7 @@ class ProductionPipeline:
                 rig=rig,
             )
         except Exception as exc:
-            store.finalize(status="failed", error=str(exc))
+            store.finalize(status="failed", error=str(exc) or repr(exc))
             raise
         finally:
             store.write_summary_md()
@@ -484,7 +580,7 @@ class ProductionPipeline:
                 rig=rig,
             )
         except Exception as exc:
-            store.finalize(status="failed", error=str(exc))
+            store.finalize(status="failed", error=str(exc) or repr(exc))
             raise
         finally:
             store.write_summary_md()
@@ -672,6 +768,8 @@ class ProductionPipeline:
         completed = set(store.manifest.completed_stages)
 
         preferred_meshes: list[str] = []
+        clean_ref_path: Path | None = None
+        raw_mesh_path: Path | None = None
         if start_idx <= PIPELINE_STAGES.index("base_gen") and "base_gen" not in completed:
             _, preferred_meshes = await self._stage_base_gen(
                 store=store,
@@ -685,13 +783,18 @@ class ProductionPipeline:
                 octree_res=octree_res,
                 stylize_input=stylize_input,
             )
+            opts = self._load_run_options(store)
             if preferred_meshes:
-                opts = self._load_run_options(store)
                 opts["preferred_mesh_names"] = preferred_meshes
                 self._save_run_options(store, opts)
         else:
             opts = self._load_run_options(store)
             preferred_meshes = list(opts.get("preferred_mesh_names") or [])
+
+        if opts.get("clean_ref_path"):
+            clean_ref_path = Path(str(opts["clean_ref_path"]))
+        if opts.get("raw_mesh_path"):
+            raw_mesh_path = Path(str(opts["raw_mesh_path"]))
 
         bake_maps: dict[str, str] = {}
         if start_idx <= PIPELINE_STAGES.index("productionize") and "productionize" not in completed:
@@ -726,6 +829,11 @@ class ProductionPipeline:
                 skip_vlm=skip_vlm,
                 rig=rig,
                 bake_maps=bake_maps,
+                image_path=image_path,
+                clean_ref_path=clean_ref_path,
+                raw_mesh_path=raw_mesh_path,
+                delight=delight,
+                preferred_meshes=preferred_meshes,
             )
 
         if "export" not in completed:
@@ -865,6 +973,15 @@ class ProductionPipeline:
             )
 
             artifacts_map["raw_mesh"] = str(img_result.mesh_path)
+            clean_ref = getattr(img_result, "clean_ref_path", None)
+            if clean_ref is not None:
+                artifacts_map["clean_ref"] = str(clean_ref)
+
+            opts = self._load_run_options(store)
+            opts["raw_mesh_path"] = str(img_result.mesh_path)
+            if clean_ref is not None:
+                opts["clean_ref_path"] = str(clean_ref)
+            self._save_run_options(store, opts)
 
             if detail_backend and detail_backend != backend:
                 detail_dir = store.img23d_raw_dir / "detail"
@@ -1058,6 +1175,7 @@ class ProductionPipeline:
         await self.blender.call(
             "cleanup_mesh",
             {"apply_default_base_color": bare_first},
+            timeout_s=180.0,
         )
         retopo_params: dict[str, Any] = {
             "mode": "auto",
@@ -1066,8 +1184,12 @@ class ProductionPipeline:
         }
         if is_character:
             retopo_params["protect_vertex_group"] = "Face_Hero"
-        await self.blender.call("retopo_mesh", retopo_params)
-        await self.blender.call("unwrap_pack_uvs", {})
+        await self.blender.call("retopo_mesh", retopo_params, timeout_s=180.0)
+        await self.blender.call(
+            "unwrap_pack_uvs",
+            {"shape_method": "CONVEX"},
+            timeout_s=300.0,
+        )
 
         prebake_ckpt = store.checkpoint_path("stage3_prebake")
         await self.blender.save_checkpoint(prebake_ckpt)
@@ -1392,6 +1514,11 @@ class ProductionPipeline:
         skip_vlm: bool,
         rig: bool,
         bake_maps: dict[str, str],
+        image_path: Path | None = None,
+        clean_ref_path: Path | None = None,
+        raw_mesh_path: Path | None = None,
+        delight: bool = False,
+        preferred_meshes: list[str] | None = None,
     ) -> tuple[VisualCritique | None, QaReport]:
         if skip_vlm or not profile.supports_vision:
             reason = (
@@ -1419,7 +1546,22 @@ class ProductionPipeline:
         current_qa = qa_report
         last_critique: VisualCritique | None = None
         visual_repairs = 0
+        max_visual_loops = min(max(0, int(self.config.max_visual_qa_repairs)), 3)
         last_visual_feedback: str | None = None
+        attempted_tools: set[str] = set()
+        active_ckpt = (
+            store.latest_blend_path
+            or store.best_blend_path
+            or store.checkpoint_path("stage5_visual_0")
+        )
+        if not active_ckpt.exists():
+            await self.blender.save_checkpoint(active_ckpt)
+
+        ref_image_path: Path | None = None
+        if clean_ref_path is not None and Path(clean_ref_path).is_file():
+            ref_image_path = Path(clean_ref_path)
+        elif image_path is not None and Path(image_path).is_file():
+            ref_image_path = Path(image_path)
 
         while True:
             step_idx, _step_dir = store.next_step_dir(f"visual_qa_{visual_repairs}")
@@ -1457,20 +1599,17 @@ class ProductionPipeline:
                 store.run_dir / "contact_sheet.png",
             )
 
+            jev_decision: str | None = None
             async with self.gpu_lease.acquire(
                 owner="vlm_critique",
                 min_free_vram_mb=profile.min_free_vram_mb,
             ) as lease:
                 if profile.vlm_backend == "d1_omni":
-                    last_critique, jev_decision = await self.vlm_reviewer.critique_renders_d1_omni(
-                        spec,
-                        sheet_path,
-                        d1_omni_python=self.config.d1_omni_python,
-                        weights_dir=self.config.d1_omni_weights_dir,
-                        threshold=self.config.d1_omni_threshold,
-                        tau_low=self.config.d1_omni_tau_low,
-                        tau_high=self.config.d1_omni_tau_high,
-                        max_disagreement=self.config.d1_omni_max_disagreement,
+                    last_critique, jev_decision = await self._invoke_d1_omni_critique(
+                        spec=spec,
+                        sheet_path=sheet_path,
+                        view_paths=view_paths,
+                        ref_image_path=ref_image_path,
                     )
                     # Jev selective abstention: escalate ONLY ambiguous assets to Tier-2 VLM if configured
                     if jev_decision == "abstain" and profile.vlm_fallback_model:
@@ -1490,8 +1629,20 @@ class ProductionPipeline:
                                 current_qa,
                                 uv_layout_path=uv_layout_path,
                             )
+                            jev_decision = "pass" if last_critique.passed else "fail"
                         finally:
                             await self.llm_client.stop_model()
+                    elif jev_decision == "abstain" and last_critique.passed:
+                        # Strict gate: unresolved abstain MUST never pass silently.
+                        last_critique = last_critique.model_copy(
+                            update={
+                                "passed": False,
+                                "summary": (
+                                    f"{last_critique.summary} "
+                                    "[StrictGate: unresolved abstain treated as fail]"
+                                ).strip(),
+                            }
+                        )
                 else:
                     await self._start_llm_for_profile(profile, role="vlm")
                     try:
@@ -1504,6 +1655,20 @@ class ProductionPipeline:
                         )
                     finally:
                         await self.llm_client.stop_model()
+
+            failed_gates = _extract_failed_gates(last_critique, jev_decision=jev_decision)
+            if current_qa.passed:
+                store.record_visual_checkpoint(
+                    active_ckpt,
+                    float(last_critique.overall_score),
+                    last_critique.passed,
+                    failed_gates,
+                )
+            else:
+                store.manifest.failed_gates = list(
+                    dict.fromkeys([*failed_gates, "geo_qa_failed"])
+                )
+                store.save_manifest()
 
             self._log_llm_turn(
                 store=store,
@@ -1523,15 +1688,133 @@ class ProductionPipeline:
             store.record_step(
                 "visual_qa",
                 status="completed",
+                checkpoint_path=active_ckpt,
                 qa_score=float(last_critique.overall_score),
-                notes=f"passed={last_critique.passed}, defects={len(last_critique.defects)}",
+                notes=(
+                    f"passed={last_critique.passed}, defects={len(last_critique.defects)}"
+                    + (f", failed_gates={failed_gates}" if failed_gates else "")
+                ),
                 artifacts={"contact_sheet": str(sheet_path)},
                 step_index=step_idx,
             )
 
-            if last_critique.passed or visual_repairs >= self.config.max_visual_qa_repairs:
+            if last_critique.passed or visual_repairs >= max_visual_loops:
                 break
 
+            # Deterministic Defect-to-Tool Router (max 3 loops, max 1 attempt per root-cause tool)
+            sorted_defects = sorted(
+                last_critique.defects,
+                key=lambda d: _SEVERITY_RANK.get(getattr(d, "severity", "major"), 1),
+            )
+            can_repaint = (
+                ref_image_path is not None
+                and raw_mesh_path is not None
+                and Path(raw_mesh_path).is_file()
+                and hasattr(self.img23d, "paint_mesh")
+            )
+            matched_routes: list[tuple[str, str, Any]] = []
+            for defect in sorted_defects:
+                classified = _classify_visual_defect(defect)
+                if classified is None:
+                    continue
+                defect_tag, tool_name = classified
+                if tool_name == "repaint_hunyuan_isolated" and not can_repaint:
+                    continue
+                matched_routes.append((defect_tag, tool_name, defect))
+
+            if matched_routes:
+                next_route = next(
+                    (r for r in matched_routes if r[1] not in attempted_tools),
+                    None,
+                )
+                if next_route is None:
+                    # Defect persisted after its mapped tool already ran -> stop immediately
+                    persisted_tools = sorted({r[1] for r in matched_routes})
+                    store.append_turn(
+                        ConversationTurn(
+                            stage="visual_qa",
+                            role="system",
+                            model_tier=profile.name,
+                            prompt_summary=(
+                                f"Stopping Stage 5: defects {failed_gates} persisted after "
+                                f"mapped tool(s) {persisted_tools} already ran."
+                            ),
+                            payload={
+                                "failed_gates": failed_gates,
+                                "attempted_tools": sorted(attempted_tools),
+                            },
+                        )
+                    )
+                    break
+
+                defect_tag, tool_name, target_defect = next_route
+                attempted_tools.add(tool_name)
+                visual_repairs += 1
+                ok, err_msg = await self._run_deterministic_visual_tool(
+                    tool_name=tool_name,
+                    defect_tag=defect_tag,
+                    defect=target_defect,
+                    store=store,
+                    spec=spec,
+                    rig=rig,
+                    bake_maps=bake_maps,
+                    ref_image_path=ref_image_path,
+                    raw_mesh_path=raw_mesh_path,
+                    delight=delight,
+                    preferred_meshes=preferred_meshes,
+                    repair_idx=visual_repairs,
+                )
+                store.append_turn(
+                    ConversationTurn(
+                        stage="visual_qa",
+                        role="tool",
+                        model_tier=profile.name,
+                        model_id=tool_name,
+                        prompt_summary=(
+                            f"Routed {defect_tag} -> {tool_name} (attempt {visual_repairs})"
+                            if ok
+                            else f"Routed {defect_tag} -> {tool_name} FAILED: {err_msg}"
+                        ),
+                        payload={
+                            "ok": ok,
+                            "tool": tool_name,
+                            "defect_tag": defect_tag,
+                            "error": err_msg,
+                        },
+                    )
+                )
+                if not ok:
+                    last_visual_feedback = (
+                        f"Deterministic tool '{tool_name}' for '{defect_tag}' FAILED: {err_msg}."
+                    )
+                    if not any(r[1] not in attempted_tools for r in matched_routes):
+                        break
+                    continue
+
+                cand_ckpt = store.checkpoint_path(f"stage5_visual_repair_{visual_repairs}")
+                await self.blender.save_checkpoint(cand_ckpt)
+                new_qa = await self._run_validate_qa(spec, rig=rig)
+                prev_best = store.manifest.best_qa_score
+                improved = store.record_qa(new_qa.score, cand_ckpt)
+
+                if prev_best is not None and new_qa.score < prev_best:
+                    if store.best_blend_path is not None:
+                        await self.blender.load_checkpoint(store.best_blend_path)
+                        active_ckpt = store.best_blend_path
+                    last_visual_feedback = (
+                        f"Deterministic tool '{tool_name}' WORSENED GeoQA "
+                        f"({new_qa.score:.1f} < {prev_best:.1f}) and was rolled back."
+                    )
+                else:
+                    if improved or new_qa.score >= current_qa.score:
+                        current_qa = new_qa
+                    active_ckpt = cand_ckpt
+                    last_visual_feedback = (
+                        f"Deterministic tool '{tool_name}' succeeded (GeoQA={new_qa.score:.1f})."
+                    )
+                continue
+
+            # Fallback for unmapped/generic visual defects: LLM visual repair
             summary = await self.blender.call("get_scene_summary", {})
             action, vram_used = await self._request_repair_action(
                 self._build_visual_repair_messages(
@@ -1594,12 +1877,14 @@ class ProductionPipeline:
             if prev_best is not None and new_qa.score < prev_best:
                 if store.best_blend_path is not None:
                     await self.blender.load_checkpoint(store.best_blend_path)
+                    active_ckpt = store.best_blend_path
                 last_visual_feedback = (
                     f"Previous visual repair ({action.action_type}, op={action.op_name}) WORSENED GeoQA "
                     f"({new_qa.score:.1f} < {prev_best:.1f}) and was rolled back."
                 )
             elif improved or new_qa.score >= current_qa.score:
                 current_qa = new_qa
+                active_ckpt = cand_ckpt
                 last_visual_feedback = (
                     f"Previous visual repair ({action.action_type}, op={action.op_name}) succeeded "
                     f"(GeoQA={new_qa.score:.1f})."
@@ -1623,8 +1908,18 @@ class ProductionPipeline:
         rig: bool,
     ) -> dict[str, str]:
         await self.blender.start()
-        if store.best_blend_path is not None and store.best_blend_path.exists():
-            await self.blender.load_checkpoint(store.best_blend_path)
+        geo_ok = qa_report.passed if qa_report is not None else False
+        export_ckpt = (
+            store.best_visual_blend_path
+            if (
+                store.best_visual_blend_path is not None
+                and store.best_visual_blend_path.exists()
+                and (qa_report is None or geo_ok)
+            )
+            else store.best_blend_path
+        )
+        if export_ckpt is not None and export_ckpt.exists():
+            await self.blender.load_checkpoint(export_ckpt)
 
         exports: dict[str, str] = {}
         stem = _safe_stem(spec.name)
@@ -1647,14 +1942,21 @@ class ProductionPipeline:
                 (res or {}).get("export_path") or (res or {}).get("out_path") or out_path
             )
 
-        geo_ok = qa_report.passed if qa_report is not None else False
         vlm_ok = True if skip_vlm else (critique.passed if critique is not None else False)
         final_status = "completed" if (geo_ok and vlm_ok) else "degraded"
+        final_failed_gates: list[str] = []
+        if final_status == "degraded":
+            final_failed_gates.extend(store.manifest.failed_gates)
+            if not geo_ok:
+                final_failed_gates.append("geo_qa_failed")
+            if not vlm_ok:
+                final_failed_gates.extend(_extract_failed_gates(critique))
+            final_failed_gates = list(dict.fromkeys(final_failed_gates))
 
         store.record_step(
             "export",
             status="completed",
-            checkpoint_path=store.best_blend_path,
+            checkpoint_path=export_ckpt,
             qa_score=qa_report.score if qa_report is not None else None,
             notes=f"status={final_status}, formats={list(exports.keys())}",
             artifacts=exports,
@@ -1669,7 +1971,11 @@ class ProductionPipeline:
             )
         )
         store.mark_stage_completed("export")
-        store.finalize(status=final_status, exports=exports)
+        store.finalize(
+            status=final_status,
+            exports=exports,
+            failed_gates=final_failed_gates,
+        )
         return exports
 
     # ------------------------------------------------------------------
@@ -1728,6 +2034,332 @@ class ProductionPipeline:
         except (TypeError, ValueError):
             pass
         return await self.img23d.generate(**kwargs)
+
+    async def _invoke_d1_omni_critique(
+        self,
+        *,
+        spec: AssetSpec,
+        sheet_path: Path,
+        view_paths: dict[str, Path] | None = None,
+        ref_image_path: Path | None = None,
+    ) -> tuple[VisualCritique, str]:
+        """Invoke ``VlmReviewer.critique_renders_d1_omni`` with signature-safe optional kwargs."""
+        kwargs: dict[str, Any] = {
+            "d1_omni_python": self.config.d1_omni_python,
+            "weights_dir": self.config.d1_omni_weights_dir,
+            "threshold": self.config.d1_omni_threshold,
+            "tau_low": self.config.d1_omni_tau_low,
+            "tau_high": self.config.d1_omni_tau_high,
+            "max_disagreement": self.config.d1_omni_max_disagreement,
+            "view_paths": view_paths,
+            "ref_image_path": ref_image_path,
+        }
+        try:
+            sig = inspect.signature(self.vlm_reviewer.critique_renders_d1_omni)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if not accepts_var_kw:
+                kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+        return await self.vlm_reviewer.critique_renders_d1_omni(
+            spec,
+            sheet_path,
+            **kwargs,
+        )
+
+    async def _invoke_img23d_paint(
+        self,
+        *,
+        image_path: Path,
+        base_mesh_path: Path,
+        out_dir: Path,
+        texture_size: int = 1024,
+        delight: bool = False,
+    ) -> Any:
+        """Invoke ``Img23dRunner.paint_mesh`` with signature-safe kwargs."""
+        paint_fn = getattr(self.img23d, "paint_mesh")
+        kwargs: dict[str, Any] = {
+            "image_path": image_path,
+            "base_mesh_path": base_mesh_path,
+            "out_dir": out_dir,
+            "texture_size": texture_size,
+            "delight": delight,
+        }
+        try:
+            sig = inspect.signature(paint_fn)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if not accepts_var_kw:
+                kwargs = {k: v for k, v in kwargs.items() if k in sig.parameters}
+        except (TypeError, ValueError):
+            pass
+        return await paint_fn(**kwargs)
+
+    async def _run_deterministic_visual_tool(
+        self,
+        *,
+        tool_name: str,
+        defect_tag: str,
+        defect: Any,
+        store: RunStore,
+        spec: AssetSpec,
+        rig: bool,
+        bake_maps: dict[str, str],
+        ref_image_path: Path | None,
+        raw_mesh_path: Path | None,
+        delight: bool,
+        preferred_meshes: list[str] | None,
+        repair_idx: int,
+    ) -> tuple[bool, str | None]:
+        """Execute a deterministic Stage-5 repair tool mapped from a visual defect."""
+        try:
+            if tool_name == "repaint_hunyuan_isolated":
+                if ref_image_path is None or raw_mesh_path is None:
+                    return False, "Missing ref_image_path or raw_mesh_path for repaint_hunyuan_isolated"
+                return await self._run_repaint_hunyuan_isolated(
+                    store=store,
+                    spec=spec,
+                    rig=rig,
+                    bake_maps=bake_maps,
+                    ref_image_path=ref_image_path,
+                    raw_mesh_path=raw_mesh_path,
+                    delight=delight,
+                    preferred_meshes=preferred_meshes,
+                    repair_idx=repair_idx,
+                )
+
+            if tool_name == "reorient_canonical":
+                desc_lower = str(getattr(defect, "description", "") or "").lower()
+                is_yaw_flip = any(
+                    kw in desc_lower for kw in ("back", "backward", "yaw", "180")
+                )
+                rot_code = (
+                    "import math, bpy\n"
+                    "for obj in bpy.data.objects:\n"
+                    "    if obj.type == 'MESH' and not obj.name.startswith(('_Studio', '_Harness')):\n"
+                    + (
+                        "        obj.rotation_euler.z += math.pi\n"
+                        if is_yaw_flip
+                        else "        obj.rotation_euler.x += math.pi / 2.0\n"
+                    )
+                )
+                with suppress(Exception):
+                    await self.blender.call("exec_bpy", {"code": rot_code})
+                norm_params: dict[str, Any] = {"pivot_mode": spec.pivot_mode}
+                is_character = rig or _is_character_spec(spec)
+                if spec.dimensions_m:
+                    if is_character and len(spec.dimensions_m) >= 3:
+                        norm_params["target_height_m"] = float(spec.dimensions_m[2])
+                    else:
+                        norm_params["target_max_dim_m"] = float(max(spec.dimensions_m))
+                await self.blender.call("normalize_transform_pivot", norm_params)
+                return True, None
+
+            if tool_name == "delight_and_dilate_uv":
+                albedo_path = bake_maps.get("albedo")
+                if albedo_path:
+                    delight_out = store.textures_dir / f"albedo_delighted_v{repair_idx}.png"
+                    delight_res = await self.blender.call(
+                        "delight_albedo_cpu",
+                        {
+                            "albedo_path": albedo_path,
+                            "ao_path": bake_maps.get("ao"),
+                            "out_path": str(delight_out),
+                        },
+                    )
+                    new_albedo = str(
+                        (delight_res or {}).get("albedo_delighted_path") or albedo_path
+                    )
+                    bake_maps["albedo"] = new_albedo
+                    summary = await self.blender.call("get_scene_summary", {})
+                    lowpoly_name, _ = _pick_primary_mesh_names(
+                        summary,
+                        preferred_names=preferred_meshes,
+                    )
+                    if lowpoly_name is not None:
+                        is_matte_organic = rig or _is_character_spec(spec) or spec.asset_type == "prop_organic"
+                        mat_params: dict[str, Any] = {
+                            "object_names": [lowpoly_name],
+                            "lock_agx": True,
+                        }
+                        if is_matte_organic:
+                            mat_params["material_preset"] = "matte_fabric"
+                        for key in ("albedo", "normal", "roughness", "metallic", "ao", "orm"):
+                            if bake_maps.get(key):
+                                mat_params[f"{key}_path"] = bake_maps[key]
+                        await self.blender.call("build_pbr_material", mat_params)
+                await self.blender.call(
+                    "unwrap_pack_uvs",
+                    {
+                        "island_margin": 0.02,
+                        "pack_margin": 0.015,
+                        "clear_existing": False,
+                        "shape_method": "CONVEX",
+                    },
+                    timeout_s=300.0,
+                )
+                return True, None
+
+            if tool_name == "cleanup_mesh":
+                await self.blender.call("cleanup_mesh", {})
+                return True, None
+
+            return False, f"Unknown deterministic visual tool: {tool_name}"
+        except Exception as exc:
+            return False, str(exc)
+
+    async def _run_repaint_hunyuan_isolated(
+        self,
+        *,
+        store: RunStore,
+        spec: AssetSpec,
+        rig: bool,
+        bake_maps: dict[str, str],
+        ref_image_path: Path,
+        raw_mesh_path: Path,
+        delight: bool,
+        preferred_meshes: list[str] | None,
+        repair_idx: int,
+    ) -> tuple[bool, str | None]:
+        """Run isolated Hunyuan3D-Paint on the raw mesh, re-import into Blender, and re-bake PBR."""
+        repaint_dir = store.img23d_raw_dir / f"repaint_{repair_idx}"
+        repaint_dir.mkdir(parents=True, exist_ok=True)
+
+        async with self.gpu_lease.acquire(
+            owner="img23d_paint",
+            min_free_vram_mb=self.config.min_free_vram_img23d_mb,
+        ):
+            paint_res = await self._invoke_img23d_paint(
+                image_path=ref_image_path,
+                base_mesh_path=raw_mesh_path,
+                out_dir=repaint_dir,
+                texture_size=1024,
+                delight=delight,
+            )
+
+        if getattr(paint_res, "paint_failed", False):
+            return False, str(getattr(paint_res, "paint_error", None) or "paint_mesh failed")
+
+        painted_mesh_path = Path(paint_res.mesh_path)
+        await self.blender.call("clear_scene", {})
+        await self.blender.call("set_units_metric", {})
+        import_res = await self.blender.call(
+            "import_asset",
+            {
+                "filepath": str(painted_mesh_path),
+                "apply_default_base_color": False,
+                "clear_scene": True,
+            },
+        )
+        imported_meshes = list(
+            (import_res or {}).get("mesh_objects")
+            or (import_res or {}).get("imported_objects")
+            or preferred_meshes
+            or []
+        )
+
+        is_character = rig or _is_character_spec(spec)
+        norm_params: dict[str, Any] = {"pivot_mode": spec.pivot_mode}
+        if spec.dimensions_m:
+            if is_character and len(spec.dimensions_m) >= 3:
+                norm_params["target_height_m"] = float(spec.dimensions_m[2])
+            else:
+                norm_params["target_max_dim_m"] = float(max(spec.dimensions_m))
+        await self.blender.call("normalize_transform_pivot", norm_params)
+        await self.blender.call(
+            "cleanup_mesh",
+            {"apply_default_base_color": False},
+            timeout_s=180.0,
+        )
+
+        retopo_params: dict[str, Any] = {
+            "mode": "auto",
+            "target_tris": spec.poly_budget_tris,
+            "keep_highpoly": True,
+        }
+        if is_character:
+            retopo_params["protect_vertex_group"] = "Face_Hero"
+        await self.blender.call("retopo_mesh", retopo_params, timeout_s=180.0)
+        await self.blender.call(
+            "unwrap_pack_uvs",
+            {"shape_method": "CONVEX"},
+            timeout_s=300.0,
+        )
+
+        prebake_ckpt = store.checkpoint_path(f"stage5_repaint_{repair_idx}_prebake")
+        await self.blender.save_checkpoint(prebake_ckpt)
+
+        summary = await self.blender.call("get_scene_summary", {})
+        lowpoly_name, highpoly_name = _pick_primary_mesh_names(
+            summary,
+            preferred_names=imported_meshes,
+        )
+        if lowpoly_name is not None:
+            is_matte_organic = is_character or spec.asset_type == "prop_organic"
+            bake_dir = store.textures_dir
+            bake_dir.mkdir(parents=True, exist_ok=True)
+            bake_params: dict[str, Any] = {
+                "lowpoly_name": lowpoly_name,
+                "out_dir": str(bake_dir),
+                "target_engine": spec.target_engine,
+                "use_gpu": True,
+            }
+            if highpoly_name is not None:
+                bake_params["highpoly_name"] = highpoly_name
+            if is_matte_organic:
+                bake_params["roughness_base"] = 0.72
+                bake_params["metallic_base"] = 0.0
+
+            async with self.gpu_lease.acquire(
+                owner="cycles_bake",
+                min_free_vram_mb=self.config.min_free_vram_img23d_mb,
+            ):
+                bake_res = await self.blender.run_isolated_cycles_op(
+                    prebake_ckpt,
+                    "bake_pbr_maps",
+                    bake_params,
+                    timeout_s=300.0,
+                )
+
+            await self.blender.load_checkpoint(prebake_ckpt)
+            new_maps = {
+                str(k): str(v) for k, v in ((bake_res or {}).get("maps") or {}).items()
+            }
+            bake_maps.update(new_maps)
+
+            albedo_path = bake_maps.get("albedo")
+            should_delight = bool(
+                albedo_path
+                and (delight or _albedo_has_specular_hotspots(Path(albedo_path)))
+            )
+            if should_delight and albedo_path:
+                delight_res = await self.blender.call(
+                    "delight_albedo_cpu",
+                    {
+                        "albedo_path": albedo_path,
+                        "ao_path": bake_maps.get("ao"),
+                        "out_path": str(bake_dir / f"albedo_repaint_{repair_idx}_delighted.png"),
+                    },
+                )
+                bake_maps["albedo"] = str(
+                    (delight_res or {}).get("albedo_delighted_path") or albedo_path
+                )
+
+            mat_params: dict[str, Any] = {
+                "object_names": [lowpoly_name],
+                "lock_agx": True,
+            }
+            if is_matte_organic:
+                mat_params["material_preset"] = "matte_fabric"
+            for key in ("albedo", "normal", "roughness", "metallic", "ao", "orm"):
+                if bake_maps.get(key):
+                    mat_params[f"{key}_path"] = bake_maps[key]
+            await self.blender.call("build_pbr_material", mat_params)
+
+        return True, None
 
     def _log_llm_turn(
         self,

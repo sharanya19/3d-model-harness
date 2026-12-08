@@ -72,6 +72,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional local diffusers checkpoint directory for --stylize-input pixar",
     )
     parser.add_argument(
+        "--paint-only",
+        action="store_true",
+        default=False,
+        help="Run Hunyuan3D-Paint texture synthesis only on --base-mesh and emit IMG23D_RESULT JSON",
+    )
+    parser.add_argument(
+        "--base-mesh",
+        type=Path,
+        default=None,
+        help="Existing base mesh (.glb/.obj) for --paint-only mode",
+    )
+    parser.add_argument(
+        "--gpu-delight",
+        action="store_true",
+        default=False,
+        help="Load hunyuan3d-delight-v2-0 on GPU inside Hunyuan3D-Paint instead of _PassthroughDelight",
+    )
+    parser.add_argument(
         "--octree-res",
         type=int,
         choices=[256, 384],
@@ -216,6 +234,133 @@ def _replace_property_getter(instance: Any, property_name: str, new_getter: Any)
 
 
 STUDIO_BG_RGB: tuple[int, int, int] = (229, 231, 235)
+MAX_PREPROCESS_DIM: int = 768
+
+
+def _cap_image_max_dim(
+    img: Any,
+    max_dim: int = MAX_PREPROCESS_DIM,
+    *,
+    Image_mod: Any | None = None,
+) -> tuple[Any, bool]:
+    """Downscale image proportionally when max(width, height) > max_dim."""
+    if Image_mod is None:
+        from PIL import Image as Image_mod
+
+    w, h = img.size
+    longest = max(w, h)
+    if longest <= max_dim or max_dim <= 0:
+        return img, False
+
+    scale = max_dim / float(longest)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    resampling = getattr(Image_mod, "Resampling", Image_mod)
+    resized = img.resize((new_w, new_h), resampling.LANCZOS)
+    return resized, True
+
+
+def _trim_bottom_floor_reflection(
+    rgb_u8: Any,
+    alpha_u8: Any,
+    np_mod: Any,
+) -> tuple[Any, bool]:
+    """Gently trim a glossy floor reflection attached to the bottom edge of a cutout.
+
+    Only triggers when the foreground height is >= 48 px and a bottom band (<= 28%
+    of foreground height) vertically mirrors the colors directly above the seam
+    while exhibiting reflection attenuation (faded alpha, desaturated/dimmed RGB,
+    or softer vertical gradients).
+    """
+    fg = alpha_u8 > 16
+    if not bool(fg.any()):
+        return alpha_u8, False
+
+    ys, _xs = np_mod.where(fg)
+    y0, y1 = int(ys.min()), int(ys.max())
+    fh = y1 - y0 + 1
+    if fh < 48:
+        return alpha_u8, False
+
+    y_min = y0 + int(fh * 0.72)
+    y_max = y0 + int(fh * 0.92)
+
+    best_split_y: int | None = None
+    best_score = float("inf")
+
+    for split_y in range(y_min, y_max + 1):
+        refl_h = y1 - split_y + 1
+        if refl_h < 4 or split_y - refl_h < y0:
+            continue
+
+        below_a = alpha_u8[split_y : y1 + 1]
+        above_a = alpha_u8[split_y - refl_h : split_y][::-1]
+        below_fg = below_a > 16
+        below_count = int(below_fg.sum())
+        if below_count < 16:
+            continue
+
+        overlap = below_fg & (above_a > 16)
+        overlap_count = int(overlap.sum())
+        if overlap_count / float(below_count) < 0.55:
+            continue
+
+        below_rgb = rgb_u8[split_y : y1 + 1].astype(np_mod.float32) / 255.0
+        above_rgb = rgb_u8[split_y - refl_h : split_y][::-1].astype(np_mod.float32) / 255.0
+        b_vals = below_rgb[overlap]
+        a_vals = above_rgb[overlap]
+
+        mean_diff = float(np_mod.mean(np_mod.abs(b_vals - a_vals)))
+        if mean_diff > 0.24:
+            continue
+
+        b_norm = b_vals / np_mod.maximum(b_vals.mean(axis=1, keepdims=True), 0.05)
+        a_norm = a_vals / np_mod.maximum(a_vals.mean(axis=1, keepdims=True), 0.05)
+        chroma_mirror_diff = float(np_mod.mean(np_mod.abs(b_norm - a_norm)))
+        if chroma_mirror_diff > 0.28:
+            continue
+
+        mean_a_below = float(below_a[overlap].mean())
+        mean_a_above = float(above_a[overlap].mean())
+        alpha_faded = (mean_a_below < mean_a_above * 0.90) or (
+            mean_a_below < 215.0 and mean_a_above > 235.0
+        )
+
+        sat_below = float((b_vals.max(axis=1) - b_vals.min(axis=1)).mean())
+        sat_above = float((a_vals.max(axis=1) - a_vals.min(axis=1)).mean())
+        lum_below = float(b_vals.mean())
+        lum_above = float(a_vals.mean())
+        grad_below = float(np_mod.mean(np_mod.abs(np_mod.diff(below_rgb, axis=0))))
+        grad_above = float(np_mod.mean(np_mod.abs(np_mod.diff(above_rgb, axis=0))))
+
+        visually_attenuated = (
+            sat_above > 0.06
+            and sat_below < sat_above * 0.85
+            and lum_below < lum_above * 0.96
+        ) or (
+            grad_above > 0.015
+            and grad_below < grad_above * 0.70
+            and lum_below < lum_above * 0.95
+        )
+        if not (alpha_faded or visually_attenuated):
+            continue
+
+        score = mean_diff + 0.5 * chroma_mirror_diff
+        if score < best_score - 1e-4 or (
+            abs(score - best_score) <= 1e-4
+            and (best_split_y is None or split_y > best_split_y)
+        ):
+            best_score = score
+            best_split_y = split_y
+
+    if best_split_y is None:
+        return alpha_u8, False
+
+    out_alpha = alpha_u8.copy()
+    out_alpha[best_split_y : y1 + 1, :] = 0
+    if not bool((out_alpha > 0).any()):
+        return alpha_u8, False
+    return out_alpha, True
 
 
 def _keep_largest_fg_component(fg_mask: Any, np_mod: Any) -> Any:
@@ -355,11 +500,13 @@ def apply_cutout_hygiene(
     *,
     margin_ratio: float = 0.11,
     erode_px: int | None = None,
+    trim_reflection: bool = True,
+    warnings: list[str] | None = None,
     np_mod: Any | None = None,
     Image_mod: Any | None = None,
     ImageFilter_mod: Any | None = None,
 ) -> Any:
-    """Clean RGBA cutout on CPU: largest component, 1-2px erosion, border defringe, 10-12% #E5E7EB pad."""
+    """Clean RGBA cutout on CPU: largest component, reflection trim, 1-2px erosion, border defringe, 10-12% #E5E7EB pad."""
     if np_mod is None:
         import numpy as np_mod
     if Image_mod is None or ImageFilter_mod is None:
@@ -378,6 +525,16 @@ def apply_cutout_hygiene(
     # 1) Keep only largest connected foreground component (drops detached scraps/clutter).
     largest_mask = _keep_largest_fg_component(fg_mask, np_mod)
     arr[~largest_mask, 3] = 0
+
+    # 1b) Gently trim bottom-edge floor reflections when bottom rows mirror the subject.
+    if trim_reflection:
+        trimmed_alpha, did_trim = _trim_bottom_floor_reflection(
+            arr[:, :, :3], arr[:, :, 3], np_mod
+        )
+        if did_trim:
+            arr[:, :, 3] = trimmed_alpha
+            if warnings is not None:
+                warnings.append("Trimmed bottom-edge floor reflection from cutout.")
 
     # 2) Erode 1-2 px on alpha and decontaminate edge RGB colors.
     if erode_px is None:
@@ -446,7 +603,8 @@ def apply_clean_studio_stylization(
         from PIL import Image as Image_mod, ImageFilter as ImageFilter_mod
 
     has_alpha = img.mode == "RGBA"
-    rgba = img.convert("RGBA")
+    capped_img, _ = _cap_image_max_dim(img, max_dim=MAX_PREPROCESS_DIM, Image_mod=Image_mod)
+    rgba = capped_img.convert("RGBA")
     arr = np_mod.asarray(rgba, dtype=np_mod.uint8).copy()
     alpha_u8 = arr[:, :, 3]
     fg = alpha_u8 > 0
@@ -514,6 +672,23 @@ def _remove_background(
 ) -> tuple[Any, Path]:
     """Run background removal via cached bria-rmbg.onnx and apply CPU cutout hygiene."""
     raw_img = Image.open(image_path)
+    try:
+        from PIL import ImageOps
+
+        raw_img = ImageOps.exif_transpose(raw_img)
+    except Exception:
+        pass
+
+    orig_w, orig_h = raw_img.size
+    raw_img, was_resized = _cap_image_max_dim(
+        raw_img, max_dim=MAX_PREPROCESS_DIM, Image_mod=Image
+    )
+    if was_resized:
+        warnings.append(
+            f"Capped input image from {orig_w}x{orig_h} to {raw_img.size[0]}x{raw_img.size[1]} "
+            f"(max_dim={MAX_PREPROCESS_DIM}) before background removal."
+        )
+
     fg_rgba = None
     if raw_img.mode == "RGBA":
         alpha = np.asarray(raw_img)[:, :, 3]
@@ -541,7 +716,9 @@ def _remove_background(
             del session
             gc.collect()
 
-    fg_rgba = apply_cutout_hygiene(fg_rgba, np_mod=np, Image_mod=Image)
+    fg_rgba = apply_cutout_hygiene(
+        fg_rgba, warnings=warnings, np_mod=np, Image_mod=Image
+    )
     cutout_path = out_dir / f"{stem}_cutout.png"
     fg_rgba.save(cutout_path, format="PNG")
     return fg_rgba, cutout_path
@@ -749,7 +926,7 @@ def _run_hunyuan_paint(
     stem: str,
     repo_root: Path,
     *,
-    delight: bool,
+    gpu_delight: bool = False,
     profile: int,
     texture_size: int,
     torch: Any,
@@ -811,9 +988,14 @@ def _run_hunyuan_paint(
         # so EulerAncestralDiscreteScheduler.__init__ builds alphas_cumprod on CPU.
         torch.set_default_device(None)
         torch.cuda.reset_peak_memory_stats()
+        allow_patterns = (
+            ["hunyuan3d-delight-v2-0/*", "hunyuan3d-paint-v2-0/*"]
+            if gpu_delight
+            else ["hunyuan3d-paint-v2-0/*"]
+        )
         model_path = huggingface_hub.snapshot_download(
             repo_id="tencent/Hunyuan3D-2",
-            allow_patterns=["hunyuan3d-delight-v2-0/*", "hunyuan3d-paint-v2-0/*"],
+            allow_patterns=allow_patterns,
             ignore_patterns=[
                 "hunyuan3d-paint-v2-0/unet/*.bin",
                 "hunyuan3d-paint-v2-0/vae/*.bin",
@@ -827,7 +1009,7 @@ def _run_hunyuan_paint(
         cfg.texture_size = texture_size
 
         _orig_delight = _tex_pipes.Light_Shadow_Remover
-        if not delight:
+        if not gpu_delight:
             _tex_pipes.Light_Shadow_Remover = _PassthroughDelight
 
         prev_dtype = torch.get_default_dtype()
@@ -891,6 +1073,7 @@ def main(argv: list[str] | None = None) -> int:
     warnings: list[str] = []
     print(
         f"[img23d-worker] backend={args.backend} bare_first={args.bare_first} "
+        f"paint_only={args.paint_only} gpu_delight={args.gpu_delight} "
         f"stylize_input={args.stylize_input} stylize_only={args.stylize_only} "
         f"octree_res={args.octree_res} seed={args.seed}",
         flush=True,
@@ -903,7 +1086,17 @@ def main(argv: list[str] | None = None) -> int:
             image_path, out_dir, stem, np, Image, warnings
         )
     else:
-        rgba_img = Image.open(image_path).convert("RGBA")
+        raw_img = Image.open(image_path)
+        orig_w, orig_h = raw_img.size
+        raw_img, was_resized = _cap_image_max_dim(
+            raw_img, max_dim=MAX_PREPROCESS_DIM, Image_mod=Image
+        )
+        if was_resized:
+            warnings.append(
+                f"Capped input image from {orig_w}x{orig_h} to {raw_img.size[0]}x{raw_img.size[1]} "
+                f"(max_dim={MAX_PREPROCESS_DIM})."
+            )
+        rgba_img = raw_img.convert("RGBA")
 
     effective_stylize = args.stylize_input
     if effective_stylize == "pixar" and (
@@ -984,16 +1177,53 @@ def main(argv: list[str] | None = None) -> int:
         if cutout_path is not None:
             rgba_img.save(cutout_path, format="PNG")
 
+    clean_ref_path = out_dir / f"{stem}_clean_ref.png"
+    composite_studio_rgb(rgba_img, np_mod=np, Image_mod=Image).save(
+        clean_ref_path, format="PNG"
+    )
+
     peak_vram_mb = 0.0
     texture_paths: list[Path] = []
+    paint_failed = False
+    paint_error: str | None = None
 
-    if args.delight and args.backend in ("triposr", "hunyuan2mini"):
-        rgba_img, delight_peak = _run_standalone_delight(
-            rgba_img, repo_root, args.profile, torch, np, Image, warnings
-        )
-        peak_vram_mb = max(peak_vram_mb, delight_peak)
+    if args.paint_only:
+        if args.base_mesh is None:
+            raise ValueError("--base-mesh is required when --paint-only is set.")
+        base_glb = args.base_mesh.resolve()
+        if not base_glb.is_file():
+            raise FileNotFoundError(f"Base mesh not found: {base_glb}")
+        try:
+            mesh_path, texture_paths, paint_peak = _run_hunyuan_paint(
+                base_glb,
+                rgba_img,
+                out_dir,
+                stem,
+                repo_root,
+                gpu_delight=args.gpu_delight,
+                profile=args.profile,
+                texture_size=args.texture_size,
+                torch=torch,
+                np=np,
+                trimesh=trimesh,
+                Image=Image,
+            )
+            peak_vram_mb = max(peak_vram_mb, paint_peak)
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            paint_failed = True
+            paint_error = str(exc)
+            warnings.append(
+                f"Hunyuan3D-Paint failed ({exc}); returning untextured base mesh."
+            )
+            mesh_path = base_glb
 
-    if args.backend == "triposr":
+    elif args.backend == "triposr":
+        if args.delight:
+            rgba_img, delight_peak = _run_standalone_delight(
+                rgba_img, repo_root, args.profile, torch, np, Image, warnings
+            )
+            peak_vram_mb = max(peak_vram_mb, delight_peak)
         mesh_path, stage_peak = _run_triposr(
             rgba_img,
             out_dir,
@@ -1009,6 +1239,11 @@ def main(argv: list[str] | None = None) -> int:
         peak_vram_mb = max(peak_vram_mb, stage_peak)
 
     elif args.backend == "hunyuan2mini":
+        if args.delight:
+            rgba_img, delight_peak = _run_standalone_delight(
+                rgba_img, repo_root, args.profile, torch, np, Image, warnings
+            )
+            peak_vram_mb = max(peak_vram_mb, delight_peak)
         mesh_path, stage_peak = _run_hunyuan2mini(
             rgba_img,
             out_dir,
@@ -1042,28 +1277,33 @@ def main(argv: list[str] | None = None) -> int:
         )
         peak_vram_mb = max(peak_vram_mb, shape_peak)
 
-        try:
-            mesh_path, texture_paths, paint_peak = _run_hunyuan_paint(
-                base_glb,
-                rgba_img,
-                out_dir,
-                stem,
-                repo_root,
-                delight=args.delight,
-                profile=args.profile,
-                texture_size=args.texture_size,
-                torch=torch,
-                np=np,
-                trimesh=trimesh,
-                Image=Image,
-            )
-            peak_vram_mb = max(peak_vram_mb, paint_peak)
-        except Exception as exc:
-            traceback.print_exc(file=sys.stderr)
-            warnings.append(
-                f"Hunyuan3D-Paint failed ({exc}); returning untextured base mesh."
-            )
+        if args.bare_first:
             mesh_path = base_glb
+        else:
+            try:
+                mesh_path, texture_paths, paint_peak = _run_hunyuan_paint(
+                    base_glb,
+                    rgba_img,
+                    out_dir,
+                    stem,
+                    repo_root,
+                    gpu_delight=args.gpu_delight,
+                    profile=args.profile,
+                    texture_size=args.texture_size,
+                    torch=torch,
+                    np=np,
+                    trimesh=trimesh,
+                    Image=Image,
+                )
+                peak_vram_mb = max(peak_vram_mb, paint_peak)
+            except Exception as exc:
+                traceback.print_exc(file=sys.stderr)
+                paint_failed = True
+                paint_error = str(exc)
+                warnings.append(
+                    f"Hunyuan3D-Paint failed ({exc}); returning untextured base mesh."
+                )
+                mesh_path = base_glb
 
     elapsed_s = round(time.time() - t_start, 3)
     result = {
@@ -1071,10 +1311,13 @@ def main(argv: list[str] | None = None) -> int:
         "mesh_path": str(mesh_path),
         "texture_paths": [str(p) for p in texture_paths],
         "cutout_path": str(cutout_path) if cutout_path is not None else None,
-        "backend": args.backend,
+        "clean_ref_path": str(clean_ref_path) if clean_ref_path is not None else None,
+        "backend": "hunyuan2mini_paint" if args.paint_only else args.backend,
         "elapsed_s": elapsed_s,
         "peak_vram_mb": round(peak_vram_mb, 1),
         "warnings": warnings,
+        "paint_failed": paint_failed,
+        "paint_error": paint_error,
     }
     print(f"IMG23D_RESULT {json.dumps(result)}", flush=True)
     return 0
