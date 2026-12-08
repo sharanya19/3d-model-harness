@@ -168,6 +168,11 @@ def setup_studio(
     """1-click setup for both Google Colab (Linux) and Local Windows."""
     if preset in PRESETS:
         p = PRESETS[preset]
+        if generator_3d != p["generator_3d"]:
+            print(
+                f"[Note] PRESET='{preset}' overrode GENERATOR_3D='{generator_3d}' -> '{p['generator_3d']}'. "
+                "Pick PRESET='Custom (Use 3 Selectors Below)' to use individual model dropdowns."
+            )
         main_llm = p["main_llm"]
         adversarial_reviewer = p["adversarial_reviewer"]
         generator_3d = p["generator_3d"]
